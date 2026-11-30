@@ -36,3 +36,10 @@ gives a reason and recommends an action.
 4. **Never commit secrets.**
 5. **Everything must run for free:** open-source tools locally, and only free-tier APIs.
    API keys live in `.env`, never committed.
+
+## Local dev environment
+- Intel Mac, macOS 13.7, 8 GB RAM.
+- Docker runs via **Colima** (qemu VM, 2 CPU, 4 GB RAM), installed with **MacPorts** (no Homebrew).
+- **Docker Compose plugin** installed manually in `~/.docker/cli-plugins/`. Use `docker compose`
+  (plugin form). There is no standalone `docker-compose` command.
+- The whole Docker VM has 4 GB RAM, so keep containers lean: set heap and memory limits.
