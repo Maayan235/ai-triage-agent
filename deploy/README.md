@@ -13,49 +13,71 @@ Topics (created on startup by the one-off `kafka-init` container):
 
 Ports are bound to `127.0.0.1` only. Kafka uses PLAINTEXT with no auth — fine for local dev only.
 
-## Start
+All commands below run from this `deploy/` folder.
 
-All commands run from this `deploy/` folder.
+## 1. Start
+
+**First time only** — create your `.env` and set a real `POSTGRES_PASSWORD` in it:
 
 ```bash
-cp .env.example .env          # first time only; then set a real POSTGRES_PASSWORD
-docker compose up -d          # Kafka + Postgres
-docker compose --profile ui up -d   # ...plus Kafka UI
+cp -n .env.example .env     # -n = never overwrite an existing .env
 ```
 
-On a 2-CPU qemu VM Kafka takes ~1 minute to become healthy.
+If `.env` already exists, `cp -n` silently does nothing (on macOS it exits with status 1, which is fine).
 
-## Stop
+> ⚠️ Plain `cp .env.example .env` would **overwrite** an existing `.env` and replace your
+> password with the placeholder. Skip this step if `.env` already exists.
+
+Then, every time:
 
 ```bash
-docker compose --profile ui down    # stops containers, KEEPS data
+docker compose up -d --wait && docker compose wait kafka-init                    # Kafka + Postgres
+docker compose --profile ui up -d --wait && docker compose wait kafka-init       # ...plus Kafka UI
 ```
 
-## Reset data
+- `--wait` blocks until Kafka and Postgres are healthy (about 1 minute on a 2-CPU qemu VM).
+- `docker compose wait kafka-init` then blocks until the topics are created. `--wait` alone
+  returns as soon as `kafka-init` has *started*, so the topics might not exist yet. It prints
+  `exited with status code 0` on success.
+
+## 2. Verify
+
+The stack must be **running and healthy** first (step 1 finished without errors).
 
 ```bash
-docker compose --profile ui down -v   # deletes the kafka-data and pg-data volumes
-```
-
-Postgres init scripts in `postgres/init/` only run on an empty volume, so reset after changing them.
-
-## Verify
-
-```bash
-# 1. Everything up: kafka + postgres "healthy", kafka-init "Exited (0)", kafka-ui "Up"
+# a. Everything up: kafka + postgres "healthy", kafka-init "Exited (0)", kafka-ui "Up" (if started)
 docker compose --profile ui ps -a
 docker stats --no-stream            # memory stays under each limit
 
-# 2. Kafka: topics exist, and a message round-trips
+# b. Kafka: topics exist, and a message round-trips
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
 echo '{"event_id":"test-1","type":"login"}' | docker compose exec -T kafka \
   /opt/kafka/bin/kafka-console-producer.sh --bootstrap-server localhost:9092 --topic raw-events
 docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:9092 \
   --topic raw-events --from-beginning --max-messages 1 --timeout-ms 15000
 
-# 3. Postgres: the vector extension is installed
+# c. Postgres: the vector extension is installed
 docker compose exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dx vector"'
 docker compose exec postgres sh -c "psql -U \"\$POSTGRES_USER\" -d \"\$POSTGRES_DB\" -c \"SELECT '[1,2,3]'::vector <-> '[1,2,4]' AS distance;\""
 ```
 
-The test message stays in `raw-events`; reset data afterwards if you want a clean topic.
+The test message stays in `raw-events`. Use **Reset data** below if you want a clean topic.
+
+## 3. Stop
+
+```bash
+docker compose --profile ui down    # removes containers, KEEPS data (volumes)
+```
+
+`--profile ui` makes sure Kafka UI is stopped too. It's harmless if the UI isn't running.
+
+## 4. Reset data
+
+```bash
+docker compose --profile ui down -v   # removes containers AND the kafka-data / pg-data volumes
+```
+
+`down -v` already stops and removes the containers, so you don't need to run `down` first.
+Afterwards, start again with step 1: topics and the `vector` extension are recreated.
+
+Postgres init scripts in `postgres/init/` only run on an empty volume, so reset after changing them.
