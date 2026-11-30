@@ -36,6 +36,9 @@ gives a reason and recommends an action.
 4. **Never commit secrets.**
 5. **Everything must run for free:** open-source tools locally, and only free-tier APIs.
    API keys live in `.env`, never committed.
+6. **Ask before destructive commands** — always ask before running anything that deletes data
+   or rewrites history, e.g. `docker compose down -v`, `rm -rf`, `git reset --hard`, dropping
+   tables, or force push. Say what will be lost and wait for an explicit yes.
 
 ## Local dev environment
 - Intel Mac, macOS 13.7, 8 GB RAM.
