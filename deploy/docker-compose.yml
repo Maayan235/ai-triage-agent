@@ -1,0 +1,115 @@
+# Local infrastructure for the AI Security Event Triage Agent.
+# Run from this folder: `docker compose up -d` (add `--profile ui` for Kafka UI).
+# Sized for a 4 GB Docker VM — see memory limits below.
+
+name: triage
+
+services:
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: triage-kafka
+    ports:
+      - "127.0.0.1:9092:9092"   # EXTERNAL listener, for apps on the Mac
+    environment:
+      CLUSTER_ID: ${KAFKA_CLUSTER_ID:?set KAFKA_CLUSTER_ID in .env}
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller      # KRaft combined mode, no ZooKeeper
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # INTERNAL: other containers (kafka:19092) | EXTERNAL: the Mac (localhost:9092)
+      KAFKA_LISTENERS: INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:19092,EXTERNAL://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # Single broker => replication factor 1 everywhere
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"    # typos in topic names fail loudly
+      KAFKA_HEAP_OPTS: "-Xmx512m -Xms512m"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    mem_limit: 768m
+    healthcheck:
+      # The check starts a second JVM inside this container. Give it its own tiny heap
+      # (and a lighter GC/JIT) so it doesn't inherit the broker's 512m and risk an OOM kill.
+      test:
+        - CMD-SHELL
+        - >-
+          KAFKA_HEAP_OPTS='-Xmx64m -Xms32m'
+          KAFKA_JVM_PERFORMANCE_OPTS='-XX:+UseSerialGC -XX:TieredStopAtLevel=1'
+          /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1
+      start_period: 60s
+      interval: 30s
+      timeout: 30s   # 20s timed out once on 2-CPU qemu when several JVMs started together
+      retries: 5
+
+  # One-off job: creates topics once Kafka is healthy, then exits. Safe to re-run.
+  kafka-init:
+    image: apache/kafka:4.3.2
+    container_name: triage-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_HEAP_OPTS: "-Xmx64m -Xms32m"
+      KAFKA_JVM_PERFORMANCE_OPTS: "-XX:+UseSerialGC -XX:TieredStopAtLevel=1"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        create() {
+          /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 \
+            --create --if-not-exists --topic "$$1" --partitions "$$2" --replication-factor 1
+        }
+        create raw-events 3
+        create triage-jobs 3
+        create dlq 1
+        /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka:19092 --list
+    mem_limit: 256m
+    restart: "no"
+
+  postgres:
+    image: pgvector/pgvector:0.8.7-pg17-bookworm
+    container_name: triage-postgres
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      # Runs only when the data volume is empty (first start / after `down -v`)
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    mem_limit: 512m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      start_period: 30s
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Optional: start with `docker compose --profile ui up -d`, then open http://localhost:8080
+  kafka-ui:
+    image: kafbat/kafka-ui:v1.5.1
+    container_name: triage-kafka-ui
+    profiles: ["ui"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:19092
+      JAVA_OPTS: "-Xmx256m -Xms128m"
+    mem_limit: 512m
+
+volumes:
+  kafka-data:
+  pg-data:
