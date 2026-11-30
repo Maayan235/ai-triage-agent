@@ -1,0 +1,38 @@
+# CLAUDE.md
+
+## Project
+**AI Security Event Triage Agent** — a portfolio project. A Python event generator produces
+security events (logins, failed logins, suspicious traffic) to Kafka. A Go ingest service
+consumes them, validates, dedupes by `event_id`, stores them in PostgreSQL (with pgvector) and
+sends triage jobs. A Python LLM agent (tool calling + RAG over MITRE ATT&CK) decides severity,
+gives a reason and recommends an action.
+
+## Stack
+- **Python** — event generator, LLM agent
+- **Go** — ingest service
+- **Kafka** — event transport
+- **PostgreSQL + pgvector** — event storage and vector search
+- **LLM** — a free-tier LLM API (Gemini or Groq — to be decided). Keep the LLM client
+  swappable behind a small interface. (Local Ollama ruled out: too slow on the dev machine, an Intel Mac.)
+- **docker-compose** — local orchestration
+- **Planned:** evals, Prometheus/Grafana, Kubernetes (kind), Helm, GitHub Actions
+
+## Folder structure
+| Folder | Purpose |
+|---|---|
+| `generator/` | Python synthetic security event producer → Kafka |
+| `ingest-go/` | Go consumer: validate, dedupe, store in Postgres/pgvector, dispatch triage jobs |
+| `agent/` | Python LLM triage agent (tool calling + RAG over MITRE ATT&CK) |
+| `deploy/` | docker-compose; later kind, Helm, Prometheus/Grafana |
+| `evals/` | Datasets and scripts to evaluate triage quality |
+| `docs/` | Architecture notes and design decisions |
+
+## Working rules
+1. **Explain before doing** — say what you're about to do and why before doing it.
+2. **Small steps** — make small, reviewable changes.
+3. **Go: reviewer/tutor mode** — the user writes most of the Go code. Act as a reviewer and
+   tutor: explain idioms, point out bugs, suggest improvements. Don't write large chunks of
+   Go unless explicitly asked.
+4. **Never commit secrets.**
+5. **Everything must run for free:** open-source tools locally, and only free-tier APIs.
+   API keys live in `.env`, never committed.
