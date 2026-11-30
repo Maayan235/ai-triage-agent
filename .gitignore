@@ -1,0 +1,38 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# --- Go ---
+*.exe
+*.test
+*.out
+bin/
+coverage.*
+vendor/
+
+# --- macOS ---
+.DS_Store
+.AppleDouble
+._*
+
+# --- Secrets / env ---
+.env
+.env.*
+!.env.example
+
+# --- IDE ---
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# --- Claude Code (personal local settings) ---
+.claude/settings.local.json
