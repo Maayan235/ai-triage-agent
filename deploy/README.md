@@ -4,14 +4,17 @@ Local infrastructure via docker compose. Later: Kubernetes (kind), Helm, Prometh
 
 | Service | Image | From the Mac | From containers | Memory limit |
 |---|---|---|---|---|
-| Kafka (KRaft, single broker) | `apache/kafka:4.3.2` | `localhost:9092` | `kafka:19092` | 768 MB |
-| PostgreSQL + pgvector | `pgvector/pgvector:0.8.7-pg17-bookworm` | `localhost:5432` | `postgres:5432` | 512 MB |
+| Kafka (KRaft, single broker) | `apache/kafka:4.3.2` | `127.0.0.1:9092` | `kafka:19092` | 768 MB |
+| PostgreSQL + pgvector | `pgvector/pgvector:0.8.7-pg17-bookworm` | `127.0.0.1:5432` | `postgres:5432` | 512 MB |
 | Kafka UI (optional) | `kafbat/kafka-ui:v1.5.1` | http://localhost:8080 | — | 512 MB |
 
 Topics (created on startup by the one-off `kafka-init` container):
 `raw-events` (3 partitions), `triage-jobs` (3), `dlq` (1).
 
 Ports are bound to `127.0.0.1` only. Kafka uses PLAINTEXT with no auth — fine for local dev only.
+From the Mac, connect to Kafka at `127.0.0.1:9092` and Postgres at `127.0.0.1:5432`, not `localhost`:
+on macOS `localhost` resolves to IPv6 `::1` first, which isn't published, so clients log
+"connection refused" before falling back to IPv4.
 
 All commands below run from this `deploy/` folder.
 

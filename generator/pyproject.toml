@@ -4,3 +4,6 @@
 testpaths = ["tests"]
 pythonpath = ["."]          # so tests can `import eventgen` without installing it
 addopts = "-ra --strict-markers"
+markers = [
+    "integration: needs the docker compose stack; runs only with RUN_KAFKA_TESTS=1",
+]

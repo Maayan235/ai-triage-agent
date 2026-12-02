@@ -1,20 +1,34 @@
-"""CLI: run every scenario once and print events and labels.
+"""CLI: generate security events and print them or send them to Kafka.
 
-    python -m eventgen                  # random seed, start = now
-    python -m eventgen --seed 42        # reproducible: same events AND same event_ids
-    python -m eventgen --seed 42 --start 2026-12-01T09:00:00Z   # fully identical output
+    python -m eventgen --seed 42                              # print events + labels
+    python -m eventgen --seed 42 --sink kafka                 # send to Kafka (raw-events)
+    python -m eventgen --sink kafka --rounds 0 --interval 10  # keep sending until Ctrl-C
 
-Events go to stdout in one section, labels in a separate one: the agent will
-only ever get the first. The seed goes to stderr, so the run can be reproduced.
+stdout mode: events and labels are printed in separate sections.
+kafka mode:  events go to Kafka, labels to a local file (never to Kafka), and each
+             batch is timed to END at "now", so no event is in the future.
+The seed always goes to stderr, so any run can be reproduced.
 """
 
 import argparse
-import json
 import random
 import sys
+import time
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
+from pathlib import Path
 
-from .scenarios import run_all
+from .producer import (
+    DELIVERY_TIMEOUT_MS,
+    DeliveryStats,
+    ProducerLike,
+    kafka_config_from_env,
+    send_batch,
+    topic_from_env,
+)
+from .scenarios import run_all, run_all_ending_at
+
+DEFAULT_OUT_DIR = Path(__file__).resolve().parents[1] / "out"  # generator/out/
 
 
 def _parse_start(value: str) -> datetime:
@@ -24,21 +38,47 @@ def _parse_start(value: str) -> datetime:
     return start.astimezone(timezone.utc)
 
 
+def _non_negative_int(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more")
+    return n
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="eventgen", description=__doc__.splitlines()[0])
     parser.add_argument("--seed", type=int, default=None,
                         help="random seed (default: random, printed to stderr)")
     parser.add_argument("--start", type=_parse_start, default=None,
-                        help="ISO-8601 start time with timezone (default: now, UTC)")
+                        help="ISO-8601 start time with timezone (default: stdout mode = now; "
+                             "kafka mode = timed so the last event is now)")
+    parser.add_argument("--sink", choices=["stdout", "kafka"], default="stdout",
+                        help="where events go (default: stdout)")
+    parser.add_argument("--rounds", type=_non_negative_int, default=1,
+                        help="kafka mode: how many batches to send; 0 = until Ctrl-C (default: 1)")
+    parser.add_argument("--interval", type=float, default=5.0,
+                        help="kafka mode: seconds between batches (default: 5)")
+    parser.add_argument("--labels-out", type=Path, default=None,
+                        help="kafka mode: labels file (default: generator/out/labels-seed<SEED>.jsonl)")
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    seed = args.seed if args.seed is not None else random.randrange(2**31)
-    start = args.start or datetime.now(timezone.utc).replace(microsecond=0)
-    print(f"seed={seed} start={start.isoformat()}", file=sys.stderr)
+def round_seeds(seed: int) -> Iterator[int]:
+    """Seed for each round. Round 1 uses `seed` itself, so its event_ids match
+    stdout mode; later rounds get seeds derived from it (still reproducible)."""
+    yield seed
+    derive = random.Random(seed)
+    while True:
+        yield derive.getrandbits(63)
 
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _run_stdout(args: argparse.Namespace, seed: int) -> int:
+    start = args.start or _now().replace(microsecond=0)
+    print(f"seed={seed} start={start.isoformat()}", file=sys.stderr)
     labeled = run_all(random.Random(seed), start)
 
     print("=== Events (what the agent sees) ===")
@@ -49,6 +89,63 @@ def main(argv: list[str] | None = None) -> int:
     for le in labeled:
         print(le.label.model_dump_json())
     return 0
+
+
+def _run_kafka(args: argparse.Namespace, seed: int,
+               producer_factory: Callable[[dict], ProducerLike]) -> int:
+    config = kafka_config_from_env()
+    topic = topic_from_env()
+    labels_path: Path = args.labels_out or DEFAULT_OUT_DIR / f"labels-seed{seed}.jsonl"
+    labels_path.parent.mkdir(parents=True, exist_ok=True)
+    print(f"seed={seed} -> {config['bootstrap.servers']} topic={topic}", file=sys.stderr)
+
+    producer = producer_factory(config)
+    stats = DeliveryStats()
+    queued = 0
+    try:
+        with labels_path.open("w") as labels_file:
+            for i, round_seed in enumerate(round_seeds(seed)):
+                if args.rounds and i >= args.rounds:
+                    break
+                if i > 0:
+                    time.sleep(args.interval)
+                batch = (run_all(random.Random(round_seed), args.start) if args.start
+                         else run_all_ending_at(round_seed, _now()))
+                queued += send_batch(producer, topic, batch, stats, labels_file)
+                print(f"round {i + 1}: queued {len(batch)} events (seed={round_seed})",
+                      file=sys.stderr)
+    except KeyboardInterrupt:
+        print("interrupted, flushing what was queued...", file=sys.stderr)
+    finally:
+        # Wait for every queued message to be delivered (or to time out).
+        not_delivered = producer.flush(DELIVERY_TIMEOUT_MS / 1000 + 5)
+
+    stats.failed += not_delivered
+    print(f"delivered={stats.delivered} failed={stats.failed} queued={queued} "
+          f"labels={labels_path}", file=sys.stderr)
+    for err in stats.errors:
+        print(f"  error: {err}", file=sys.stderr)
+    return 0 if stats.failed == 0 else 1
+
+
+def _real_producer(config: dict) -> ProducerLike:
+    from confluent_kafka import Producer  # imported here so stdout mode never needs it
+    return Producer(config)
+
+
+def main(argv: list[str] | None = None,
+         producer_factory: Callable[[dict], ProducerLike] = _real_producer) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.sink == "stdout" and args.rounds != 1:
+        parser.error("--rounds only works with --sink kafka")
+    if args.start and args.rounds != 1:
+        parser.error("--start only works with a single round")
+
+    seed = args.seed if args.seed is not None else random.randrange(2**31)
+    if args.sink == "stdout":
+        return _run_stdout(args, seed)
+    return _run_kafka(args, seed, producer_factory)
 
 
 if __name__ == "__main__":
