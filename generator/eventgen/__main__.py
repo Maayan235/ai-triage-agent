@@ -5,8 +5,9 @@
     python -m eventgen --sink kafka --rounds 0 --interval 10  # keep sending until Ctrl-C
 
 stdout mode: events and labels are printed in separate sections.
-kafka mode:  events go to Kafka, labels to a local file (never to Kafka), and each
-             batch is timed to END at "now", so no event is in the future.
+kafka mode:  events go to Kafka, labels to a local file (never to Kafka).
+Without --start, each batch is timed to END at "now" (both modes), so no event is
+in the future. With --start, the batch begins at that time instead.
 The seed always goes to stderr, so any run can be reproduced.
 """
 
@@ -50,8 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=None,
                         help="random seed (default: random, printed to stderr)")
     parser.add_argument("--start", type=_parse_start, default=None,
-                        help="ISO-8601 start time with timezone (default: stdout mode = now; "
-                             "kafka mode = timed so the last event is now)")
+                        help="ISO-8601 time with timezone for the first event (default: "
+                             "timed so the last event is now)")
     parser.add_argument("--sink", choices=["stdout", "kafka"], default="stdout",
                         help="where events go (default: stdout)")
     parser.add_argument("--rounds", type=_non_negative_int, default=1,
@@ -77,9 +78,13 @@ def _now() -> datetime:
 
 
 def _run_stdout(args: argparse.Namespace, seed: int) -> int:
-    start = args.start or _now().replace(microsecond=0)
-    print(f"seed={seed} start={start.isoformat()}", file=sys.stderr)
-    labeled = run_all(random.Random(seed), start)
+    if args.start:
+        labeled = run_all(random.Random(seed), args.start)
+    else:
+        labeled = run_all_ending_at(seed, _now().replace(microsecond=0))
+    times = [le.event.timestamp for le in labeled]
+    print(f"seed={seed} start={min(times).isoformat()} end={max(times).isoformat()}",
+          file=sys.stderr)
 
     print("=== Events (what the agent sees) ===")
     for le in labeled:
