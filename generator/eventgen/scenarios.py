@@ -28,22 +28,25 @@ from .threat_intel import (
 )
 
 # --- Fake organisation -----------------------------------------------------
-# user -> home country. The user is the Kafka message key, so these 20 names were
-# chosen to spread evenly over the 3 raw-events partitions (7/7/6 with librdkafka's
-# default partitioner, crc32(key) % 3). Avoid "role" names like mallory/eve/sybil:
+# 50 ordinary users, grouped by home country. The user is also the Kafka message key;
+# with this many users the keys spread over the partitions naturally (names are NOT
+# picked to fit any partition count). Avoid "role" names like mallory/eve/sybil:
 # an LLM might treat the name itself as a sign of an attack.
-USERS: dict[str, str] = {
-    # partition 0
-    "erin": "JP", "grace": "GB", "judy": "US", "yara": "IL",
-    "yossi": "IL", "daniel": "FR", "lucas": "BR",
-    # partition 1
-    "maya": "IL", "hana": "JP", "kenji": "JP", "priya": "IN",
-    "emma": "AU", "nina": "FR", "raj": "IN",
-    # partition 2
-    "alice": "IL", "bob": "US", "carol": "DE", "dave": "GB",
-    "frank": "US", "heidi": "DE",
+USERS_BY_COUNTRY: dict[str, list[str]] = {
+    "IL": ["alice", "yara", "yossi", "maya", "noa", "amir", "tamar"],
+    "US": ["bob", "judy", "frank", "emily", "jason", "megan"],
+    "DE": ["carol", "heidi", "jonas", "lena", "felix", "anna"],
+    "GB": ["dave", "grace", "oliver", "harry", "chloe"],
+    "FR": ["daniel", "nina", "camille", "hugo", "ines"],
+    "JP": ["erin", "hana", "kenji", "yuki", "sota"],
+    "IN": ["priya", "raj", "ananya", "arjun", "kavya"],
+    "BR": ["lucas", "gabriel", "beatriz", "rafael", "julia"],
+    "AU": ["emma", "jack", "olivia", "noah", "ruby", "liam"],
 }
-ADMINS: frozenset[str] = frozenset({"dave", "kenji"})
+USERS: dict[str, str] = {  # user -> home country
+    user: country for country, users in USERS_BY_COUNTRY.items() for user in users
+}
+ADMINS: frozenset[str] = frozenset({"dave", "kenji", "megan"})
 NON_ADMINS: list[str] = sorted(set(USERS) - ADMINS)
 
 FILE_SERVER = IPv4Address("10.0.1.10")

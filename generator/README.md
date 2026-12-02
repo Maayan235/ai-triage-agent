@@ -69,9 +69,14 @@ Start the stack first (see [`deploy/README.md`](../deploy/README.md)), then:
 
 ### Users and partitions
 
-There are 20 fake users, chosen so their names spread evenly over the 3 `raw-events`
-partitions (librdkafka hashes the key with `crc32(key) % 3`). Names like `mallory` or `eve`
-are avoided on purpose: an LLM might treat the name itself as a sign of an attack.
+There are 50 fake users with ordinary names, spread over 9 home countries. The user is the
+Kafka key, and librdkafka picks the partition with `crc32(key) % partitions`. The names are
+**not** tuned to any partition count; the spread is whatever the hash gives. With 3 partitions
+that's currently 14 / 23 / 13 users, or about 26% / 47% / 27% of events. More users would even
+it out; nothing depends on it being exact.
+
+Names like `mallory` or `eve` are avoided on purpose: an LLM might treat the name itself as a
+sign of an attack.
 
 ## Test
 
