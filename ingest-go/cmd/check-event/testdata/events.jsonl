@@ -1,0 +1,6 @@
+{"event_id":"ad3c2d6d-1a3d-4fa7-bc89-60a923b8c1e9","timestamp":"2026-12-02T19:20:00.000Z","event_type":"login_success","user":"gabriel","src_ip":"198.51.100.32","dst_ip":null,"country":"BR","details":{"method":"password+mfa"}}
+{"event_id":"07a0ca6e-0822-48f3-ac03-1199972a8469","timestamp":"2026-12-02T19:29:48.000Z","event_type":"file_access","user":"gabriel","src_ip":"198.51.100.32","dst_ip":"10.0.1.10","country":"BR","details":{"path":"/finance/q3-report.xlsx","action":"read"}}
+{"event_id":"06cb0fb3-9a1d-4644-815e-f6d13b8faa18","timestamp":"2026-12-02T19:31:53.000Z","event_type":"file_access","user":"gabriel","src_ip":"198.51.100.32","dst_ip":"10.0.1.10","country":"BR","details":{"path":"/hr/handbook.pdf","action":"read"}}
+{"event_id":"47378190-96da-4dac-b2ff-5d2a386ecbe0","timestamp":"2026-12-02T19:35:46.000Z","event_type":"file_access","user":"gabriel","src_ip":"198.51.100.32","dst_ip":"10.0.1.10","country":"BR","details":{"path":"/shared/notes.txt","action":"read"}}
+{"event_id":"ce4a2bbd-c241-430b-81a9-e71fde8a774b","timestamp":"2026-12-02T20:04:23.000Z","event_type":"logout","user":"gabriel","src_ip":"198.51.100.32","dst_ip":null,"country":"BR","details":{}}
+{"event_id":"ad3c2d6d-1a3d-4fa7-bc89-60a923b8c1e9","scenario":"normal_session","scenario_id":"bdd640fb-0667-4ad1-9c80-317fa3b1799d","expected_severity":"info","expected_mitre":null}
