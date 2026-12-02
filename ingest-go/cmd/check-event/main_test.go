@@ -1,68 +1,86 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"errors"
+	"os"
+	"strings"
 	"testing"
 	"time"
 )
 
 func TestValidateCountry(t *testing.T) {
 	tests := []struct {
+		name    string
 		in      string
 		wantErr bool
 	}{
-		{"IL", false},
-		{"il", true},
-		{"", true},
-		{"ISR", true},
-		{"I1", true},
-		{"É", true},
+		{"valid IL", "IL", false},
+		{"lowercase", "il", true},
+		{"empty", "", true},
+		{"three letters", "ISR", true},
+		{"digit", "I1", true},
+		{"non-ASCII two-byte char", "É", true},
 	}
 	for _, tt := range tests {
-		err := validateCountry(tt.in)
-		if (err != nil) != tt.wantErr {
-			t.Errorf("validateCountry(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateCountry(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateCountry(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+		})
 	}
 }
 
 func TestValidateIP(t *testing.T) {
 	tests := []struct {
+		name    string
 		in      string
 		wantErr bool
 	}{
-		{"192.168.1.1", false},
-		{"2001:db8::1", false},
-		{"::ffff:10.0.0.1", false},
-		{"fe80::1%eth0", true},
-		{"", true},
-		{"010.0.0.1", true},
-		{"not-an-ip", true},
+		{"valid IPv4", "192.168.1.1", false},
+		{"valid IPv6", "2001:db8::1", false},
+		{"IPv4-mapped IPv6", "::ffff:10.0.0.1", false},
+		{"IPv6 with zone", "fe80::1%eth0", true},
+		{"empty", "", true},
+		{"leading zero octet", "010.0.0.1", true},
+		{"IP with port", "10.0.0.1:80", true},
+		{"CIDR block", "10.0.0.0/8", true},
+		{"surrounding spaces", " 10.0.0.1 ", true},
+		{"not an IP", "not-an-ip", true},
 	}
 	for _, tt := range tests {
-		err := validateIP(tt.in)
-		if (err != nil) != tt.wantErr {
-			t.Errorf("validateIP(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateIP(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateIP(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+		})
 	}
 }
 
 func TestValidateEventID(t *testing.T) {
 	tests := []struct {
+		name    string
 		in      string
 		wantErr bool
 	}{
-		{"550e8400-e29b-41d4-a716-446655440000", false},
-		{"550E8400-E29B-41D4-A716-446655440000", true},
-		{"{550e8400-e29b-41d4-a716-446655440000}", true},
-		{"urn:uuid:550e8400-e29b-41d4-a716-446655440000", true},
-		{"00000000-0000-0000-0000-000000000000", true},
-		{"", true},
+		{"valid canonical UUID", "550e8400-e29b-41d4-a716-446655440000", false},
+		{"uppercase UUID", "550E8400-E29B-41D4-A716-446655440000", true},
+		{"braced UUID", "{550e8400-e29b-41d4-a716-446655440000}", true},
+		{"urn prefix UUID", "urn:uuid:550e8400-e29b-41d4-a716-446655440000", true},
+		{"no hyphens", "550e8400e29b41d4a716446655440000", true},
+		{"nil UUID", "00000000-0000-0000-0000-000000000000", true},
+		{"empty", "", true},
 	}
 	for _, tt := range tests {
-		err := validateEventID(tt.in)
-		if (err != nil) != tt.wantErr {
-			t.Errorf("validateEventID(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateEventID(tt.in)
+			if (err != nil) != tt.wantErr {
+				t.Errorf("validateEventID(%q) error = %v, wantErr %v", tt.in, err, tt.wantErr)
+			}
+		})
 	}
 }
 
@@ -75,9 +93,12 @@ func TestValidateTimestamp(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid Z", "2026-12-02T15:55:00Z", false},
+		{"valid milliseconds from generator", "2026-12-02T15:55:00.123Z", false},
 		{"valid +00:00", "2026-12-02T15:55:00+00:00", false},
-		{"valid -00:00", "2026-12-02T15:55:00-00:00", false},
-		{"valid exact 1m future skew", "2026-12-02T16:01:00Z", false},
+		{"RFC3339 -00:00 offset 0", "2026-12-02T15:55:00-00:00", false},
+		{"exact minValidTime boundary", "2020-01-01T00:00:00Z", false},
+		{"exact 1m future skew", "2026-12-02T16:01:00Z", false},
+		{"1ns past future skew", "2026-12-02T16:01:00.000000001Z", true},
 		{"non-UTC offset +02:00", "2026-12-02T17:55:00+02:00", true},
 		{"too far in future (2m)", "2026-12-02T16:02:00Z", true},
 		{"unix epoch 1970", "1970-01-01T00:00:00Z", true},
@@ -102,12 +123,32 @@ func TestDecodeEvent(t *testing.T) {
 	}{
 		{
 			name:    "valid JSON with null dst_ip",
-			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{"mfa":true}}`,
+			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00.123Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{"mfa":true}}`,
 			wantErr: false,
 		},
 		{
-			name:    "unknown field rejected",
-			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{},"severity":"high"}`,
+			name:    "valid JSON with null details",
+			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00.123Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":null}`,
+			wantErr: false,
+		},
+		{
+			name:    "mixed-case field name rejected",
+			in:      `{"EVENT_ID":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{}}`,
+			wantErr: true,
+		},
+		{
+			name:    "duplicate key rejected",
+			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"ZZ","country":"IL","details":{}}`,
+			wantErr: true,
+		},
+		{
+			name:    "wrong field type rejected",
+			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":5,"src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{}}`,
+			wantErr: true,
+		},
+		{
+			name:    "generator label line rejected",
+			in:      `{"event_id":"550e8400-e29b-41d4-a716-446655440000","scenario":"brute_force","expected_severity":"high"}`,
 			wantErr: true,
 		},
 		{
@@ -128,5 +169,161 @@ func TestDecodeEvent(t *testing.T) {
 				t.Errorf("decodeEvent() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateEvent(t *testing.T) {
+	now := time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+
+	t.Run("empty event collects all 6 errors", func(t *testing.T) {
+		err := validateEvent(Event{}, now)
+		if err == nil {
+			t.Fatal("expected error for empty Event{}, got nil")
+		}
+		var multi interface{ Unwrap() []error }
+		if !errors.As(err, &multi) {
+			t.Fatalf("expected joined error with Unwrap() []error, got %T", err)
+		}
+		if got := len(multi.Unwrap()); got != 6 {
+			t.Errorf("expected 6 validation errors, got %d: %v", got, err)
+		}
+	})
+
+	t.Run("optional DstIP valid vs invalid", func(t *testing.T) {
+		base := Event{
+			EventID:   "550e8400-e29b-41d4-a716-446655440000",
+			Timestamp: "2026-12-02T15:55:00.123Z",
+			EventType: "network_connection",
+			User:      "alice",
+			SrcIP:     "10.0.0.1",
+			Country:   "IL",
+		}
+		if err := validateEvent(base, now); err != nil {
+			t.Errorf("expected nil DstIP to pass, got %v", err)
+		}
+
+		validDst := "8.8.8.8"
+		base.DstIP = &validDst
+		if err := validateEvent(base, now); err != nil {
+			t.Errorf("expected valid DstIP to pass, got %v", err)
+		}
+
+		badDst := "not-an-ip"
+		base.DstIP = &badDst
+		if err := validateEvent(base, now); err == nil {
+			t.Error("expected invalid DstIP to fail, got nil")
+		}
+	})
+
+	t.Run("whitespace-only user rejected", func(t *testing.T) {
+		e := Event{
+			EventID:   "550e8400-e29b-41d4-a716-446655440000",
+			Timestamp: "2026-12-02T15:55:00Z",
+			EventType: "login_success",
+			User:      "   ",
+			SrcIP:     "10.0.0.1",
+			Country:   "IL",
+		}
+		if err := validateEvent(e, now); err == nil {
+			t.Error("expected whitespace-only user to fail, got nil")
+		}
+	})
+}
+
+func TestRun(t *testing.T) {
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+	}
+
+	t.Run("garbage line returns exit code 1", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(strings.NewReader("garbage\n[1,2]\n"), &stdout, &stderr, fixedNow)
+		if code != 1 {
+			t.Errorf("expected exit code 1, got %d", code)
+		}
+		if stdout.Len() != 0 {
+			t.Errorf("expected empty stdout, got %q", stdout.String())
+		}
+	})
+
+	t.Run("long line over 64KB followed by valid line", func(t *testing.T) {
+		hugePad := strings.Repeat("a", 70*1024)
+		longLine := `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{"blob":"` + hugePad + `"}}`
+		secondLine := `{"event_id":"660e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:56:00Z","event_type":"logout","user":"bob","src_ip":"10.0.0.2","dst_ip":null,"country":"US","details":{}}`
+
+		var stdout, stderr bytes.Buffer
+		code := run(strings.NewReader(longLine+"\n"+secondLine+"\n"), &stdout, &stderr, fixedNow)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "660e8400-e29b-41d4-a716-446655440000") {
+			t.Errorf("expected second line after >64KB line to be processed, got stdout: %q", stdout.String())
+		}
+	})
+
+	t.Run("multi-error output prefixes every line", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(strings.NewReader("{}\n"), &stdout, &stderr, fixedNow)
+		if code != 1 {
+			t.Fatalf("expected exit code 1, got %d", code)
+		}
+		lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
+		if len(lines) != 6 {
+			t.Fatalf("expected 6 prefixed error lines, got %d:\n%s", len(lines), stderr.String())
+		}
+		for _, l := range lines {
+			if !strings.HasPrefix(l, "line 1 (): ") {
+				t.Errorf("missing line prefix on error line: %q", l)
+			}
+		}
+	})
+}
+
+func TestGeneratorFixture(t *testing.T) {
+	f, err := os.Open("testdata/events.jsonl")
+	if err != nil {
+		t.Fatalf("open fixture: %v", err)
+	}
+	defer f.Close()
+
+	scanner := bufio.NewScanner(f)
+	var eventLines []string
+	var labelLine string
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, `"expected_severity"`) {
+			labelLine = line
+		} else if strings.HasPrefix(line, "{") {
+			eventLines = append(eventLines, line)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+	if len(eventLines) == 0 {
+		t.Fatal("no event lines found in testdata/events.jsonl")
+	}
+
+	for i, line := range eventLines {
+		e, err := decodeEvent([]byte(line))
+		if err != nil {
+			t.Errorf("fixture event %d failed decode: %v", i, err)
+			continue
+		}
+		ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
+		if err != nil {
+			t.Errorf("fixture event %d invalid timestamp: %v", i, err)
+			continue
+		}
+		if err := validateEvent(e, ts); err != nil {
+			t.Errorf("fixture event %d failed validation: %v", i, err)
+		}
+	}
+
+	if labelLine != "" {
+		if _, err := decodeEvent([]byte(labelLine)); err == nil {
+			t.Error("expected fixture label line to be rejected by decodeEvent, got nil")
+		}
 	}
 }

@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -41,59 +41,67 @@ type Event struct {
 }
 
 func main() {
-	scanner := bufio.NewScanner(os.Stdin)
-	now := time.Now().UTC()
+	os.Exit(run(os.Stdin, os.Stdout, os.Stderr, time.Now))
+}
+
+func run(stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {
+	reader := bufio.NewReader(stdin)
 	hasErrors := false
 	lineNum := 0
 
-	for scanner.Scan() {
-		lineNum++
-		line := bytes.TrimSpace(scanner.Bytes())
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			lineNum++
+			line := bytes.TrimSpace(rawLine)
 
-		if len(line) == 0 || line[0] != '{' {
-			continue
+			// דילוג על שורות ריקות או כותרות ידועות של המחולל (למשל "=== Events ===")
+			if len(line) > 0 && !bytes.HasPrefix(line, []byte("=== ")) {
+				e, err := decodeEvent(line)
+				if err != nil {
+					fmt.Fprintf(stderr, "line %d: %v\n", lineNum, err)
+					hasErrors = true
+				} else if err := validateEvent(e, now().UTC()); err != nil {
+					printValidationErrors(stderr, lineNum, e.EventID, err)
+					hasErrors = true
+				} else {
+					fmt.Fprintf(stdout, "OK: %s [%s] user=%s src=%s country=%s\n",
+						e.EventID, e.EventType, e.User, e.SrcIP, e.Country)
+				}
+			}
 		}
 
-		e, err := decodeEvent(line)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "line %d: %v\n", lineNum, err)
-			hasErrors = true
-			continue
+		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				fmt.Fprintf(stderr, "reading input: %v\n", readErr)
+				hasErrors = true
+			}
+			break
 		}
-
-		if err := validateEvent(e, now); err != nil {
-			fmt.Fprintf(os.Stderr, "line %d (%s): %v\n", lineNum, e.EventID, err)
-			hasErrors = true
-			continue
-		}
-
-		fmt.Printf("OK: %s [%s] user=%s src=%s country=%s\n", e.EventID, e.EventType, e.User, e.SrcIP, e.Country)
-	}
-
-	if err := scanner.Err(); err != nil {
-		fmt.Fprintf(os.Stderr, "reading stdin: %v\n", err)
-		hasErrors = true
 	}
 
 	if hasErrors {
-		os.Exit(1)
+		return 1
 	}
+	return 0
+}
+
+func printValidationErrors(w io.Writer, lineNum int, eventID string, err error) {
+	var multi interface{ Unwrap() []error }
+	if errors.As(err, &multi) {
+		for _, subErr := range multi.Unwrap() {
+			fmt.Fprintf(w, "line %d (%s): %v\n", lineNum, eventID, subErr)
+		}
+		return
+	}
+	fmt.Fprintf(w, "line %d (%s): %v\n", lineNum, eventID, err)
 }
 
 func decodeEvent(line []byte) (Event, error) {
 	var e Event
-	dec := json.NewDecoder(bytes.NewReader(line))
-	dec.DisallowUnknownFields()
-
-	if err := dec.Decode(&e); err != nil {
+	if err := json.Unmarshal(line, &e, json.RejectUnknownMembers(true)); err != nil {
 		return Event{}, fmt.Errorf("decode event: %w", err)
 	}
-
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return Event{}, errors.New("decode event: trailing data after JSON object")
-	}
-
 	return e, nil
 }
 
@@ -107,7 +115,7 @@ func validateEvent(e Event, now time.Time) error {
 		errs = append(errs, fmt.Errorf("timestamp: %w", err))
 	}
 	if !validEventTypes[e.EventType] {
-		errs = append(errs, fmt.Errorf("event_type %q: unsupported event type", e.EventType))
+		errs = append(errs, fmt.Errorf("event_type: unsupported %q", e.EventType))
 	}
 	if strings.TrimSpace(e.User) == "" {
 		errs = append(errs, errors.New("user: must not be empty"))
@@ -133,7 +141,7 @@ func validateEventID(s string) error {
 		return fmt.Errorf("invalid UUID %q: %w", s, err)
 	}
 	if u.String() != s {
-		return fmt.Errorf("invalid UUID %q: must be canonical lowercase", s)
+		return fmt.Errorf("invalid UUID %q: must be in canonical form", s)
 	}
 	if u == uuid.Nil() {
 		return errors.New("nil UUID is not allowed")
@@ -147,7 +155,7 @@ func validateTimestamp(s string, now time.Time) error {
 		return fmt.Errorf("invalid RFC3339 value %q: %w", s, err)
 	}
 	if _, offset := t.Zone(); offset != 0 {
-		return fmt.Errorf("%q must be in UTC (got offset %d)", s, offset)
+		return fmt.Errorf("%q must be in UTC (got offset %s)", s, time.Duration(offset)*time.Second)
 	}
 	if t.After(now.Add(maxFutureSkew)) {
 		return fmt.Errorf("%q is %v in the future (max %v)", s, t.Sub(now), maxFutureSkew)
@@ -173,7 +181,7 @@ func validateCountry(s string) error {
 	if len(s) != 2 {
 		return fmt.Errorf("invalid country %q: must be 2 characters", s)
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] < 'A' || s[i] > 'Z' {
 			return fmt.Errorf("invalid country %q: must be uppercase ASCII letters", s)
 		}
