@@ -329,71 +329,86 @@ func TestRun(t *testing.T) {
 	}
 }
 
+func countLines(s string, match func(string) bool) int {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	count := 0
+	for _, line := range strings.Split(s, "\n") {
+		if match(line) {
+			count++
+		}
+	}
+	return count
+}
+
 func TestGeneratorFixture(t *testing.T) {
 	// fixture: generator --seed 42, 31 events + 31 labels
-	f, err := os.Open("testdata/events.jsonl")
+	data, err := os.ReadFile("testdata/events.jsonl")
 	if err != nil {
-		t.Fatalf("open fixture: %v", err)
-	}
-	defer f.Close()
-
-	fixedNow := func() time.Time {
-		return time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC)
+		t.Fatalf("read fixture: %v", err)
 	}
 
-	var out, errOut bytes.Buffer
-	code := run(f, &out, &errOut, fixedNow)
-
-	if code != 1 {
-		t.Errorf("expected exit code 1 (due to labels section), got %d", code)
-	}
-	if strings.Contains(errOut.String(), "expected JSON object") {
-		t.Errorf("generator headers should be skipped, got stderr:\n%s", errOut.String())
-	}
-
-	okLines := 0
-	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-		if strings.HasPrefix(line, "OK:") {
-			okLines++
-		}
-	}
-	if okLines != 31 {
-		t.Errorf("expected 31 OK lines, got %d", okLines)
-	}
-
-	errLines := strings.Split(strings.TrimSpace(errOut.String()), "\n")
-	if len(errLines) != 31 {
-		t.Errorf("expected 31 total stderr lines, got %d:\n%s", len(errLines), errOut.String())
-	}
-
-	scenarioErrs := 0
-	for _, line := range errLines {
-		if strings.Contains(line, `unknown object member name "scenario"`) {
-			scenarioErrs++
-		}
-	}
-	if scenarioErrs != 31 {
-		t.Errorf("expected 31 unknown-scenario errors, got %d", scenarioErrs)
-	}
-
-	t.Run("earlier clock rejects late events as in the future", func(t *testing.T) {
-		f2, err := os.Open("testdata/events.jsonl")
-		if err != nil {
-			t.Fatalf("open fixture: %v", err)
-		}
-		defer f2.Close()
-
-		earlierNow := func() time.Time {
-			return time.Date(2026, 12, 2, 18, 41, 12, 0, time.UTC)
+	t.Run("fixed clock: 31 OK, 31 label errors", func(t *testing.T) {
+		fixedNow := func() time.Time {
+			return time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC)
 		}
 
-		var earlyOut, earlyErr bytes.Buffer
-		earlyCode := run(f2, &earlyOut, &earlyErr, earlierNow)
-		if earlyCode != 1 {
-			t.Errorf("expected exit code 1, got %d", earlyCode)
+		var out, errOut bytes.Buffer
+		code := run(bytes.NewReader(data), &out, &errOut, fixedNow)
+
+		if code != 1 {
+			t.Errorf("expected exit code 1 (due to labels section), got %d", code)
 		}
-		if !strings.Contains(earlyErr.String(), "in the future") {
-			t.Errorf("expected future-timestamp error in stderr, got:\n%s", earlyErr.String())
+		if strings.Contains(errOut.String(), "expected JSON object") {
+			t.Errorf("generator headers should be skipped, got stderr:\n%s", errOut.String())
+		}
+
+		okLines := countLines(out.String(), func(line string) bool {
+			return strings.HasPrefix(line, "OK:")
+		})
+		if okLines != 31 {
+			t.Errorf("expected 31 OK lines, got %d", okLines)
+		}
+
+		totalErrLines := countLines(errOut.String(), func(string) bool { return true })
+		if totalErrLines != 31 {
+			t.Errorf("expected 31 total stderr lines, got %d:\n%s", totalErrLines, errOut.String())
+		}
+
+		scenarioErrs := countLines(errOut.String(), func(line string) bool {
+			return strings.Contains(line, `unknown object member name "scenario"`)
+		})
+		if scenarioErrs != 31 {
+			t.Errorf("expected 31 unknown-scenario errors, got %d", scenarioErrs)
+		}
+	})
+
+	t.Run("mid-batch clock: 25 OK, 6 future", func(t *testing.T) {
+		midNow := func() time.Time {
+			return time.Date(2026, 12, 2, 19, 20, 0, 0, time.UTC)
+		}
+
+		var out, errOut bytes.Buffer
+		code := run(bytes.NewReader(data), &out, &errOut, midNow)
+
+		if code != 1 {
+			t.Errorf("expected exit code 1, got %d", code)
+		}
+
+		midOK := countLines(out.String(), func(line string) bool {
+			return strings.HasPrefix(line, "OK:")
+		})
+		if midOK != 25 {
+			t.Errorf("expected 25 OK lines at 19:20:00Z, got %d", midOK)
+		}
+
+		futureErrs := countLines(errOut.String(), func(line string) bool {
+			return strings.Contains(line, "in the future")
+		})
+		if futureErrs != 6 {
+			t.Errorf("expected 6 future-timestamp errors at 19:20:00Z, got %d", futureErrs)
 		}
 	})
 }
