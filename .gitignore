@@ -17,6 +17,7 @@ build/
 bin/
 coverage.*
 vendor/
+/ingest-go/check-event
 
 # --- macOS ---
 .DS_Store
