@@ -28,14 +28,22 @@ from .threat_intel import (
 )
 
 # --- Fake organisation -----------------------------------------------------
-USERS: dict[str, str] = {  # user -> home country
-    "alice": "IL",
-    "bob": "US",
-    "carol": "DE",
-    "dave": "GB",
-    "erin": "JP",
+# user -> home country. The user is the Kafka message key, so these 20 names were
+# chosen to spread evenly over the 3 raw-events partitions (7/7/6 with librdkafka's
+# default partitioner, crc32(key) % 3). Avoid "role" names like mallory/eve/sybil:
+# an LLM might treat the name itself as a sign of an attack.
+USERS: dict[str, str] = {
+    # partition 0
+    "erin": "JP", "grace": "GB", "judy": "US", "yara": "IL",
+    "yossi": "IL", "daniel": "FR", "lucas": "BR",
+    # partition 1
+    "maya": "IL", "hana": "JP", "kenji": "JP", "priya": "IN",
+    "emma": "AU", "nina": "FR", "raj": "IN",
+    # partition 2
+    "alice": "IL", "bob": "US", "carol": "DE", "dave": "GB",
+    "frank": "US", "heidi": "DE",
 }
-ADMINS: frozenset[str] = frozenset({"dave"})
+ADMINS: frozenset[str] = frozenset({"dave", "kenji"})
 NON_ADMINS: list[str] = sorted(set(USERS) - ADMINS)
 
 FILE_SERVER = IPv4Address("10.0.1.10")
@@ -272,3 +280,16 @@ def run_all(rng: random.Random, start: datetime,
     for i, scenario_fn in enumerate(SCENARIOS.values()):
         out.extend(scenario_fn(rng, start + i * gap))
     return out
+
+
+def run_all_ending_at(seed: int, end: datetime) -> list[LabeledEvent]:
+    """Like run_all, but timed so the LAST event is exactly at `end` (e.g. now),
+    so no event has a timestamp in the future.
+
+    All times in a batch are relative to its start, so we generate once to
+    measure the span, then replay the same seed starting at `end - span`.
+    event_ids depend only on the seed, so they're the same as run_all's.
+    """
+    probe = run_all(random.Random(seed), end)
+    span = max(le.event.timestamp for le in probe) - end
+    return run_all(random.Random(seed), end - span)
