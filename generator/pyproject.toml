@@ -1,0 +1,6 @@
+# Tool configuration only (no packaging yet).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]          # so tests can `import eventgen` without installing it
+addopts = "-ra --strict-markers"
