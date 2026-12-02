@@ -22,13 +22,19 @@ cd generator
 ## Run: print to the screen
 
 ```bash
-.venv/bin/python -m eventgen                                     # random seed, start = now
-.venv/bin/python -m eventgen --seed 42                           # reproducible
+.venv/bin/python -m eventgen                                     # random seed, last event = now
+.venv/bin/python -m eventgen --seed 42                           # reproducible event_ids
 .venv/bin/python -m eventgen --seed 42 --start 2026-12-01T09:00:00Z   # byte-for-byte identical
 ```
 
 It runs every scenario once and prints two sections: **Events** (what the agent sees) and
-**Labels** (ground truth, never sent to the agent). The seed and start time go to stderr.
+**Labels** (ground truth, never sent to the agent). The seed and the first/last event times
+go to stderr.
+
+- **Without `--start`**, the batch is timed so its last event is "now" (same as Kafka mode),
+  so no event is in the future. Timestamps change between runs; `event_id`s don't.
+- **With `--start`**, the first event is at that time. Same seed + same `--start` gives
+  byte-for-byte identical output.
 
 ## Run: send to Kafka
 
@@ -81,7 +87,7 @@ sign of an attack.
 ## Test
 
 ```bash
-.venv/bin/python -m pytest                                   # ~890 tests, no Kafka needed
+.venv/bin/python -m pytest                                   # ~920 tests, no Kafka needed
 RUN_KAFKA_TESTS=1 .venv/bin/python -m pytest -m integration  # round trip through real Kafka
 ```
 
