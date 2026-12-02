@@ -48,3 +48,7 @@ gives a reason and recommends an action.
 - **Docker Compose plugin** installed manually in `~/.docker/cli-plugins/`. Use `docker compose`
   (plugin form). There is no standalone `docker-compose` command.
 - The whole Docker VM has 4 GB RAM, so keep containers lean: set heap and memory limits.
+- **Go 1.27.4** (darwin/amd64), installed with the official pkg into `/usr/local/go`
+  (`/usr/local/go/bin` is on PATH via `/etc/paths.d/go`).
+- **Python 3.12** (MacPorts, `/opt/local/bin/python3.12`) for the generator; each Python
+  service has its own `.venv`.
