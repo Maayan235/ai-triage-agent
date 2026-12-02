@@ -14,6 +14,8 @@ gives a reason and recommends an action.
 - **PostgreSQL + pgvector** — event storage and vector search
 - **LLM** — a free-tier LLM API (Gemini or Groq — to be decided). Keep the LLM client
   swappable behind a small interface. (Local Ollama ruled out: too slow on the dev machine, an Intel Mac.)
+- **LangGraph** — orchestrates the agent as a multi-step workflow (planned)
+- **FastAPI** — HTTP endpoint that exposes triage results (planned)
 - **docker-compose** — local orchestration
 - **Planned:** evals, Prometheus/Grafana, Kubernetes (kind), Helm, GitHub Actions
 
@@ -22,7 +24,7 @@ gives a reason and recommends an action.
 |---|---|
 | `generator/` | Python synthetic security event producer → Kafka |
 | `ingest-go/` | Go consumer: validate, dedupe, store in Postgres/pgvector, dispatch triage jobs |
-| `agent/` | Python LLM triage agent (tool calling + RAG over MITRE ATT&CK) |
+| `agent/` | Python LLM triage agent (LangGraph, tool calling + RAG over MITRE ATT&CK), FastAPI endpoint |
 | `deploy/` | docker-compose; later kind, Helm, Prometheus/Grafana |
 | `evals/` | Datasets and scripts to evaluate triage quality |
 | `docs/` | Architecture notes and design decisions |
