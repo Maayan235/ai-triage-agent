@@ -11,56 +11,59 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
 ## Architecture
 
 ```
-            ┌────────────────────┐
- events ──► │  Ingest service    │  Go · Kafka consumer
-            │  validate, enrich  │
-            └─────────┬──────────┘
-                      │  normalized events
-                      ▼
-            ┌────────────────────┐      ┌─────────────────────┐
-            │   PostgreSQL +     │◄────►│  Anomaly scoring    │  Python · Isolation Forest
-            │   pgvector         │      │  (classical ML)     │  tracked with MLflow
-            └─────────┬──────────┘      └─────────────────────┘
-                      │  similar past events (RAG)
-                      ▼
-            ┌────────────────────┐
-            │  Triage agent      │  Python · LLM (free-tier API)
-            │  tools + reasoning │  orchestrated as a multi-step workflow
-            └─────────┬──────────┘
-                      │  verdict, explanation, next steps
-                      ▼
-            ┌────────────────────┐
-            │  API               │  FastAPI
-            └────────────────────┘
+ ┌────────────────────┐
+ │  Event generator   │  Python · synthetic logins, brute force, impossible travel, ...
+ └─────────┬──────────┘
+           │  Kafka topic: raw-events
+           ▼
+ ┌────────────────────┐
+ │  Ingest service    │  Go · validate, dedupe by event_id      ──► dlq (invalid events)
+ └─────────┬──────────┘
+           │  store                        Kafka topic: triage-jobs
+           ▼                                          │
+ ┌────────────────────┐                               ▼
+ │   PostgreSQL +     │◄──── event history ────┌────────────────────┐
+ │   pgvector         │◄──── MITRE ATT&CK ─────│  Triage agent      │  Python · LangGraph
+ └────────────────────┘      (RAG)             │  tools + reasoning │  LLM (free-tier API)
+                                               └─────────┬──────────┘
+                                                         │  severity, reason, action
+                                                         ▼
+                                               ┌────────────────────┐
+                                               │  API               │  FastAPI
+                                               └────────────────────┘
+
+ Observability: Prometheus + Grafana · Deploy: docker compose → Kubernetes (kind) + Helm
 ```
 
 **Components**
 
 | Component | Tech | Role |
 | --- | --- | --- |
-| Ingest service | Go, Kafka | Consumes raw security events, validates and normalizes them |
-| Storage + retrieval | PostgreSQL, pgvector | Stores events and embeddings; retrieves similar past events as context |
-| Anomaly scoring | Python, scikit-learn, MLflow | Classical ML baseline that scores how unusual an event is |
-| Triage agent | Python, LLM API | Multi-step agent: retrieves context, calls tools, returns a verdict with reasoning |
-| Evaluation | Python | Golden dataset of labeled events; measures accuracy and consistency of verdicts |
+| Event generator | Python, Kafka | Produces synthetic security events, with ground-truth labels kept separately for evals |
+| Ingest service | Go, Kafka | Consumes raw events, validates them, dedupes by `event_id`, stores them, sends triage jobs |
+| Storage + retrieval | PostgreSQL, pgvector | Stores events and embeddings; retrieves event history and MITRE ATT&CK techniques (RAG) |
+| Triage agent | Python, LangGraph, LLM API | Multi-step agent: calls tools, retrieves context, returns severity, reason and recommended action |
 | API | FastAPI | Exposes triage results |
+| Evaluation | Python | Golden dataset of labeled events; measures accuracy and consistency of verdicts |
+| Observability | Prometheus, Grafana | Metrics for throughput, latency and verdicts |
+| Deployment | docker compose, kind, Helm | Local dev stack, then Kubernetes |
 | CI | GitHub Actions | Runs tests and the evaluation suite on every change |
 
 ## Roadmap
 
 - [x] Repository setup and project skeleton
 - [x] Local environment (Docker via Colima)
-- [ ] Kafka + PostgreSQL/pgvector with Docker Compose
-- [ ] Go ingest service: consume, validate, normalize, store
+- [x] Kafka + PostgreSQL/pgvector with Docker Compose
 - [ ] Sample event generator (synthetic security events)
-- [ ] Embeddings + similar-event retrieval (RAG)
+- [ ] Go ingest service: consume, validate, dedupe, store
+- [ ] RAG: embeddings for event history and MITRE ATT&CK in pgvector
 - [ ] Triage agent: prompt, tool calls, structured verdict
-- [ ] Evaluation suite with a labeled golden dataset
-- [ ] Anomaly scoring model (Isolation Forest) tracked in MLflow
+- [ ] Agent orchestration with LangGraph
 - [ ] FastAPI endpoint for triage results
+- [ ] Evaluation suite with a labeled golden dataset
+- [ ] Observability: Prometheus + Grafana
+- [ ] Kubernetes (kind) + Helm charts
 - [ ] CI pipeline: tests + evals on every pull request
-- [ ] Optional: Spark batch job for historical backfill
-- [ ] Optional: small TypeScript dashboard
 
 ## Design notes
 
