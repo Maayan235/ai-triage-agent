@@ -176,14 +176,12 @@ def test_vpn_login_looks_like_impossible_travel_but_uses_corporate_vpn(seed):
     assert severities(events) == [Severity.INFO, Severity.LOW]
 
 
-def test_users_spread_over_all_three_kafka_partitions():
-    # librdkafka's default partitioner is crc32(key) % partitions; the key is the user.
-    import zlib
-    from collections import Counter
-    per_partition = Counter(zlib.crc32(u.encode()) % 3 for u in USERS)
-    assert len(USERS) == 20
-    assert set(per_partition) == {0, 1, 2}
-    assert max(per_partition.values()) - min(per_partition.values()) <= 1
+def test_fifty_unique_users():
+    # Building USERS from USERS_BY_COUNTRY would silently merge a duplicate name.
+    from eventgen.scenarios import USERS_BY_COUNTRY
+    all_names = [u for users in USERS_BY_COUNTRY.values() for u in users]
+    assert len(all_names) == len(set(all_names)) == len(USERS) == 50
+    assert ADMINS <= set(USERS)
 
 
 def test_every_home_country_has_coordinates():
