@@ -330,25 +330,70 @@ func TestRun(t *testing.T) {
 }
 
 func TestGeneratorFixture(t *testing.T) {
+	// fixture: generator --seed 42, 31 events + 31 labels
 	f, err := os.Open("testdata/events.jsonl")
 	if err != nil {
 		t.Fatalf("open fixture: %v", err)
 	}
 	defer f.Close()
 
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 2, 20, 0, 0, 0, time.UTC)
+	}
+
 	var out, errOut bytes.Buffer
-	code := run(f, &out, &errOut, time.Now)
+	code := run(f, &out, &errOut, fixedNow)
 
 	if code != 1 {
 		t.Errorf("expected exit code 1 (due to labels section), got %d", code)
 	}
-	if !strings.Contains(out.String(), "OK:") {
-		t.Errorf("expected valid events in stdout, got %q", out.String())
-	}
 	if strings.Contains(errOut.String(), "expected JSON object") {
 		t.Errorf("generator headers should be skipped, got stderr:\n%s", errOut.String())
 	}
-	if !strings.Contains(errOut.String(), "decode event:") {
-		t.Errorf("expected label lines to fail decodeEvent, got stderr:\n%s", errOut.String())
+
+	okLines := 0
+	for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+		if strings.HasPrefix(line, "OK:") {
+			okLines++
+		}
 	}
+	if okLines != 31 {
+		t.Errorf("expected 31 OK lines, got %d", okLines)
+	}
+
+	errLines := strings.Split(strings.TrimSpace(errOut.String()), "\n")
+	if len(errLines) != 31 {
+		t.Errorf("expected 31 total stderr lines, got %d:\n%s", len(errLines), errOut.String())
+	}
+
+	scenarioErrs := 0
+	for _, line := range errLines {
+		if strings.Contains(line, `unknown object member name "scenario"`) {
+			scenarioErrs++
+		}
+	}
+	if scenarioErrs != 31 {
+		t.Errorf("expected 31 unknown-scenario errors, got %d", scenarioErrs)
+	}
+
+	t.Run("earlier clock rejects late events as in the future", func(t *testing.T) {
+		f2, err := os.Open("testdata/events.jsonl")
+		if err != nil {
+			t.Fatalf("open fixture: %v", err)
+		}
+		defer f2.Close()
+
+		earlierNow := func() time.Time {
+			return time.Date(2026, 12, 2, 18, 41, 12, 0, time.UTC)
+		}
+
+		var earlyOut, earlyErr bytes.Buffer
+		earlyCode := run(f2, &earlyOut, &earlyErr, earlierNow)
+		if earlyCode != 1 {
+			t.Errorf("expected exit code 1, got %d", earlyCode)
+		}
+		if !strings.Contains(earlyErr.String(), "in the future") {
+			t.Errorf("expected future-timestamp error in stderr, got:\n%s", earlyErr.String())
+		}
+	})
 }
