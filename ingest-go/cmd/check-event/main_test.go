@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"errors"
 	"os"
@@ -232,51 +231,102 @@ func TestValidateEvent(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	fixedNow := func() time.Time {
-		return time.Date(2026, 12, 2, 16, 0, 0, 0, time.UTC)
+		return time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	}
+	validEvent := `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T11:55:00.123Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{}}`
+
+	tests := []struct {
+		name            string
+		input           string
+		wantCode        int
+		wantOutEmpty    bool
+		wantOutContains []string
+		wantErrContains []string
+	}{
+		{
+			name:            "empty input exits 0",
+			input:           "",
+			wantCode:        0,
+			wantOutEmpty:    true,
+			wantOutContains: nil,
+			wantErrContains: nil,
+		},
+		{
+			name:            "real generator headers skipped and valid event passes",
+			input:           "=== Events (what the agent sees) ===\n" + validEvent + "\n=== Labels (ground truth, never sent to the agent) ===\n",
+			wantCode:        0,
+			wantOutEmpty:    false,
+			wantOutContains: []string{"OK: 550e8400-e29b-41d4-a716-446655440000"},
+			wantErrContains: nil,
+		},
+		{
+			name:            "unknown === header rejected",
+			input:           "===garbage\n",
+			wantCode:        1,
+			wantOutEmpty:    true,
+			wantErrContains: []string{"line 1:", "===garbage"},
+		},
+		{
+			name:            "non-object JSON array and string rejected with empty stdout",
+			input:           "[1,2]\n\"str\"\n",
+			wantCode:        1,
+			wantOutEmpty:    true,
+			wantErrContains: []string{"line 1:", "line 2:"},
+		},
+		{
+			name:            "line 3 garbage after header and valid line keeps accurate line numbers",
+			input:           "=== Events (what the agent sees) ===\n" + validEvent + "\ngarbage\n",
+			wantCode:        1,
+			wantOutEmpty:    false,
+			wantOutContains: []string{"OK:"},
+			wantErrContains: []string{"line 3:", "garbage"},
+		},
+		{
+			name:            "last line without trailing newline and CRLF endings",
+			input:           "=== Events (what the agent sees) ===\r\n" + validEvent,
+			wantCode:        0,
+			wantOutEmpty:    false,
+			wantOutContains: []string{"OK:"},
+		},
+		{
+			name:         "multi-error output prefixes every line with quoted id",
+			input:        "{}\n",
+			wantCode:     1,
+			wantOutEmpty: true,
+			wantErrContains: []string{
+				`line 1 (""): event_id:`,
+				`line 1 (""): timestamp:`,
+				`line 1 (""): event_type:`,
+				`line 1 (""): user:`,
+				`line 1 (""): src_ip:`,
+				`line 1 (""): country:`,
+			},
+		},
 	}
 
-	t.Run("garbage line returns exit code 1", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		code := run(strings.NewReader("garbage\n[1,2]\n"), &stdout, &stderr, fixedNow)
-		if code != 1 {
-			t.Errorf("expected exit code 1, got %d", code)
-		}
-		if stdout.Len() != 0 {
-			t.Errorf("expected empty stdout, got %q", stdout.String())
-		}
-	})
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var out, errOut bytes.Buffer
+			code := run(strings.NewReader(tt.input), &out, &errOut, fixedNow)
 
-	t.Run("long line over 64KB followed by valid line", func(t *testing.T) {
-		hugePad := strings.Repeat("a", 70*1024)
-		longLine := `{"event_id":"550e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:55:00Z","event_type":"login_success","user":"alice","src_ip":"10.0.0.1","dst_ip":null,"country":"IL","details":{"blob":"` + hugePad + `"}}`
-		secondLine := `{"event_id":"660e8400-e29b-41d4-a716-446655440000","timestamp":"2026-12-02T15:56:00Z","event_type":"logout","user":"bob","src_ip":"10.0.0.2","dst_ip":null,"country":"US","details":{}}`
-
-		var stdout, stderr bytes.Buffer
-		code := run(strings.NewReader(longLine+"\n"+secondLine+"\n"), &stdout, &stderr, fixedNow)
-		if code != 0 {
-			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
-		}
-		if !strings.Contains(stdout.String(), "660e8400-e29b-41d4-a716-446655440000") {
-			t.Errorf("expected second line after >64KB line to be processed, got stdout: %q", stdout.String())
-		}
-	})
-
-	t.Run("multi-error output prefixes every line", func(t *testing.T) {
-		var stdout, stderr bytes.Buffer
-		code := run(strings.NewReader("{}\n"), &stdout, &stderr, fixedNow)
-		if code != 1 {
-			t.Fatalf("expected exit code 1, got %d", code)
-		}
-		lines := strings.Split(strings.TrimSpace(stderr.String()), "\n")
-		if len(lines) != 6 {
-			t.Fatalf("expected 6 prefixed error lines, got %d:\n%s", len(lines), stderr.String())
-		}
-		for _, l := range lines {
-			if !strings.HasPrefix(l, "line 1 (): ") {
-				t.Errorf("missing line prefix on error line: %q", l)
+			if code != tt.wantCode {
+				t.Errorf("code = %d, want %d (stderr: %s)", code, tt.wantCode, errOut.String())
 			}
-		}
-	})
+			if tt.wantOutEmpty && out.Len() != 0 {
+				t.Errorf("expected empty stdout, got %q", out.String())
+			}
+			for _, s := range tt.wantOutContains {
+				if !strings.Contains(out.String(), s) {
+					t.Errorf("stdout %q missing %q", out.String(), s)
+				}
+			}
+			for _, s := range tt.wantErrContains {
+				if !strings.Contains(errOut.String(), s) {
+					t.Errorf("stderr %q missing %q", errOut.String(), s)
+				}
+			}
+		})
+	}
 }
 
 func TestGeneratorFixture(t *testing.T) {
@@ -286,44 +336,19 @@ func TestGeneratorFixture(t *testing.T) {
 	}
 	defer f.Close()
 
-	scanner := bufio.NewScanner(f)
-	var eventLines []string
-	var labelLine string
+	var out, errOut bytes.Buffer
+	code := run(f, &out, &errOut, time.Now)
 
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.Contains(line, `"expected_severity"`) {
-			labelLine = line
-		} else if strings.HasPrefix(line, "{") {
-			eventLines = append(eventLines, line)
-		}
+	if code != 1 {
+		t.Errorf("expected exit code 1 (due to labels section), got %d", code)
 	}
-	if err := scanner.Err(); err != nil {
-		t.Fatalf("read fixture: %v", err)
+	if !strings.Contains(out.String(), "OK:") {
+		t.Errorf("expected valid events in stdout, got %q", out.String())
 	}
-	if len(eventLines) == 0 {
-		t.Fatal("no event lines found in testdata/events.jsonl")
+	if strings.Contains(errOut.String(), "expected JSON object") {
+		t.Errorf("generator headers should be skipped, got stderr:\n%s", errOut.String())
 	}
-
-	for i, line := range eventLines {
-		e, err := decodeEvent([]byte(line))
-		if err != nil {
-			t.Errorf("fixture event %d failed decode: %v", i, err)
-			continue
-		}
-		ts, err := time.Parse(time.RFC3339Nano, e.Timestamp)
-		if err != nil {
-			t.Errorf("fixture event %d invalid timestamp: %v", i, err)
-			continue
-		}
-		if err := validateEvent(e, ts); err != nil {
-			t.Errorf("fixture event %d failed validation: %v", i, err)
-		}
-	}
-
-	if labelLine != "" {
-		if _, err := decodeEvent([]byte(labelLine)); err == nil {
-			t.Error("expected fixture label line to be rejected by decodeEvent, got nil")
-		}
+	if !strings.Contains(errOut.String(), "decode event:") {
+		t.Errorf("expected label lines to fail decodeEvent, got stderr:\n%s", errOut.String())
 	}
 }

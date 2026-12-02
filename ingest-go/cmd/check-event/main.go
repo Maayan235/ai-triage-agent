@@ -1,3 +1,5 @@
+// Command check-event reads JSON event lines from stdin, validates them against
+// the event schema, and writes valid summaries to stdout or errors to stderr.
 package main
 
 import (
@@ -14,7 +16,10 @@ import (
 	"uuid"
 )
 
-const maxFutureSkew = time.Minute
+const (
+	maxFutureSkew = time.Minute
+	maxLineBytes  = 1024 * 1024
+)
 
 var (
 	minValidTime = time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -44,40 +49,48 @@ func main() {
 	os.Exit(run(os.Stdin, os.Stdout, os.Stderr, time.Now))
 }
 
-func run(stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {
-	reader := bufio.NewReader(stdin)
+func run(in io.Reader, out, errOut io.Writer, now func() time.Time) int {
+	// known limitation: Scanner stops on lines > 1 MB.
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(nil, maxLineBytes)
+
 	hasErrors := false
 	lineNum := 0
 
-	for {
-		rawLine, readErr := reader.ReadBytes('\n')
-		if len(rawLine) > 0 {
-			lineNum++
-			line := bytes.TrimSpace(rawLine)
+	for scanner.Scan() {
+		lineNum++
+		line := bytes.TrimSpace(scanner.Bytes())
 
-			// דילוג על שורות ריקות או כותרות ידועות של המחולל (למשל "=== Events ===")
-			if len(line) > 0 && !bytes.HasPrefix(line, []byte("=== ")) {
-				e, err := decodeEvent(line)
-				if err != nil {
-					fmt.Fprintf(stderr, "line %d: %v\n", lineNum, err)
-					hasErrors = true
-				} else if err := validateEvent(e, now().UTC()); err != nil {
-					printValidationErrors(stderr, lineNum, e.EventID, err)
-					hasErrors = true
-				} else {
-					fmt.Fprintf(stdout, "OK: %s [%s] user=%s src=%s country=%s\n",
-						e.EventID, e.EventType, e.User, e.SrcIP, e.Country)
-				}
-			}
+		if len(line) == 0 || isKnownHeader(line) {
+			continue
 		}
 
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
-				fmt.Fprintf(stderr, "reading input: %v\n", readErr)
-				hasErrors = true
-			}
-			break
+		if line[0] != '{' {
+			fmt.Fprintf(errOut, "line %d: expected JSON object, got %q\n", lineNum, line)
+			hasErrors = true
+			continue
 		}
+
+		e, err := decodeEvent(line)
+		if err != nil {
+			fmt.Fprintf(errOut, "line %d: %v\n", lineNum, err)
+			hasErrors = true
+			continue
+		}
+
+		if err := validateEvent(e, now()); err != nil {
+			printErrors(errOut, lineNum, e.EventID, err)
+			hasErrors = true
+			continue
+		}
+
+		fmt.Fprintf(out, "OK: %s [%s] user=%s src=%s country=%s\n",
+			e.EventID, e.EventType, e.User, e.SrcIP, e.Country)
+	}
+
+	if err := scanner.Err(); err != nil {
+		fmt.Fprintf(errOut, "reading input: %v\n", err)
+		hasErrors = true
 	}
 
 	if hasErrors {
@@ -86,15 +99,20 @@ func run(stdin io.Reader, stdout, stderr io.Writer, now func() time.Time) int {
 	return 0
 }
 
-func printValidationErrors(w io.Writer, lineNum int, eventID string, err error) {
-	var multi interface{ Unwrap() []error }
-	if errors.As(err, &multi) {
-		for _, subErr := range multi.Unwrap() {
-			fmt.Fprintf(w, "line %d (%s): %v\n", lineNum, eventID, subErr)
+func isKnownHeader(line []byte) bool {
+	return len(line) > 8 &&
+		bytes.HasPrefix(line, []byte("=== ")) &&
+		bytes.HasSuffix(line, []byte(" ==="))
+}
+
+func printErrors(w io.Writer, lineNum int, id string, err error) {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, subErr := range joined.Unwrap() {
+			fmt.Fprintf(w, "line %d (%q): %v\n", lineNum, id, subErr)
 		}
 		return
 	}
-	fmt.Fprintf(w, "line %d (%s): %v\n", lineNum, eventID, err)
+	fmt.Fprintf(w, "line %d (%q): %v\n", lineNum, id, err)
 }
 
 func decodeEvent(line []byte) (Event, error) {
