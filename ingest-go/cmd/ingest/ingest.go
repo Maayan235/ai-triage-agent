@@ -1,0 +1,153 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"time"
+	"unicode/utf8"
+
+	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
+)
+
+const (
+	schemaVersionHeader    = "schema_version"
+	supportedSchemaVersion = "1"
+
+	// Stages, in the order handle checks them. The stage goes into the dlq.stage header.
+	stageSchema   = "schema"
+	stageDecode   = "decode"
+	stageValidate = "validate"
+
+	// DLQ headers added next to the original ones.
+	hdrDLQStage           = "dlq.stage"
+	hdrDLQError           = "dlq.error"
+	hdrDLQSourceTopic     = "dlq.source_topic"
+	hdrDLQSourcePartition = "dlq.source_partition"
+	hdrDLQSourceOffset    = "dlq.source_offset"
+	hdrDLQFailedAt        = "dlq.failed_at"
+
+	// maxDLQErrorBytes caps dlq.error: validation errors quote field values, so an
+	// attacker-sized value would otherwise become an equally big header.
+	maxDLQErrorBytes = 1024
+	truncatedSuffix  = "…(truncated)"
+)
+
+// producer is the part of *kgo.Client that handle needs. Tests pass a fake.
+type producer interface {
+	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
+}
+
+// ingester holds what handle depends on.
+type ingester struct {
+	producer producer
+	dlqTopic string
+	now      func() time.Time
+}
+
+// handle checks one record.
+//
+// A bad message is never an error: it goes to the DLQ and handle returns nil, so its
+// offset is committed and one malformed message can't stop the service (a "poison
+// pill"). handle returns an error only when infrastructure fails, such as the DLQ
+// write itself; then the loop exits and a restart retries the same record.
+func (in *ingester) handle(ctx context.Context, rec *kgo.Record) error {
+	now := in.now()
+	v, stage, err := checkRecord(rec, now)
+	if err == nil {
+		// Step 6 stores the event and sends the triage job here.
+		slog.InfoContext(ctx, "valid event",
+			"partition", rec.Partition,
+			"offset", rec.Offset,
+			"event_id", v.EventID,
+			"event_type", v.EventType,
+			"user", v.User,
+		)
+		return nil
+	}
+
+	slog.WarnContext(ctx, "invalid record, sending to DLQ",
+		"partition", rec.Partition,
+		"offset", rec.Offset,
+		"stage", stage,
+		"err", err,
+	)
+	// ProduceSync waits for Kafka's ack, so the commit after the batch means
+	// "this record is either handled or safely in the DLQ".
+	if err := in.producer.ProduceSync(ctx, dlqRecord(rec, in.dlqTopic, stage, err, now)).FirstErr(); err != nil {
+		return fmt.Errorf("produce to %s: %w", in.dlqTopic, err)
+	}
+	return nil
+}
+
+// checkRecord runs the checks in order. The schema header comes first, so a future
+// format is never misread as the current one. On failure it returns the stage that failed.
+func checkRecord(rec *kgo.Record, now time.Time) (event.Validated, string, error) {
+	version, ok := headerValue(rec, schemaVersionHeader)
+	if !ok {
+		return event.Validated{}, stageSchema, errors.New("missing schema_version header")
+	}
+	if version != supportedSchemaVersion {
+		return event.Validated{}, stageSchema, fmt.Errorf("unsupported schema_version %q", version)
+	}
+
+	e, err := event.Decode(rec.Value)
+	if err != nil {
+		return event.Validated{}, stageDecode, err
+	}
+	v, err := event.Validate(e, now)
+	if err != nil {
+		return event.Validated{}, stageValidate, err
+	}
+	return v, "", nil
+}
+
+// dlqRecord builds the dead-letter record. Key and value are the original bytes, so a
+// fixed message can be replayed later. The original headers are kept, and the dlq.*
+// headers say why it failed and where it came from. Source topic, partition and offset
+// identify the original message, which lets a DLQ reader dedupe a repeated write.
+func dlqRecord(rec *kgo.Record, topic, stage string, err error, now time.Time) *kgo.Record {
+	headers := make([]kgo.RecordHeader, 0, len(rec.Headers)+6)
+	headers = append(headers, rec.Headers...)
+	headers = append(headers,
+		kgo.RecordHeader{Key: hdrDLQStage, Value: []byte(stage)},
+		kgo.RecordHeader{Key: hdrDLQError, Value: []byte(capString(err.Error(), maxDLQErrorBytes))},
+		kgo.RecordHeader{Key: hdrDLQSourceTopic, Value: []byte(rec.Topic)},
+		kgo.RecordHeader{Key: hdrDLQSourcePartition, Value: []byte(strconv.FormatInt(int64(rec.Partition), 10))},
+		kgo.RecordHeader{Key: hdrDLQSourceOffset, Value: []byte(strconv.FormatInt(rec.Offset, 10))},
+		kgo.RecordHeader{Key: hdrDLQFailedAt, Value: []byte(now.UTC().Format(time.RFC3339))},
+	)
+	return &kgo.Record{
+		Topic:   topic,
+		Key:     rec.Key,
+		Value:   rec.Value,
+		Headers: headers,
+	}
+}
+
+// capString returns s cut to at most maxBytes, including a truncation marker,
+// without splitting a UTF-8 character.
+func capString(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := s[:maxBytes-len(truncatedSuffix)]
+	for len(cut) > 0 && !utf8.ValidString(cut) {
+		cut = cut[:len(cut)-1]
+	}
+	return cut + truncatedSuffix
+}
+
+// headerValue returns the first header named key, and whether it exists.
+func headerValue(rec *kgo.Record, key string) (string, bool) {
+	for _, h := range rec.Headers {
+		if h.Key == key {
+			return string(h.Value), true
+		}
+	}
+	return "", false
+}
