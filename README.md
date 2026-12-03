@@ -54,8 +54,8 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
 - [x] Repository setup and project skeleton
 - [x] Local environment (Docker via Colima)
 - [x] Kafka + PostgreSQL/pgvector with Docker Compose
-- [ ] Sample event generator (synthetic security events)
-- [ ] Go ingest service: consume, validate, dedupe, store
+- [x] Sample event generator (synthetic security events)
+- [ ] Go ingest service: consume, validate, dedupe, store (in progress: validation and schema migrations done; next: event store)
 - [ ] RAG: embeddings for event history and MITRE ATT&CK in pgvector
 - [ ] Triage agent: prompt, tool calls, structured verdict
 - [ ] Agent orchestration with LangGraph
