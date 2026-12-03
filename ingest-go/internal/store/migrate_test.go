@@ -65,11 +65,15 @@ func TestListMigrations(t *testing.T) {
 
 		for _, bad := range badNames {
 			t.Run(bad, func(t *testing.T) {
+				// A valid file next to the bad one, so a "no migrations found" error
+				// can't make this test pass by accident.
 				files := fstest.MapFS{
-					bad: {Data: []byte("SELECT 1;")},
+					"999_ok.sql": {Data: []byte("SELECT 1;")},
+					bad:          {Data: []byte("SELECT 1;")},
 				}
-				if _, err := listMigrations(files); err == nil {
-					t.Errorf("expected error for %q, got nil", bad)
+				_, err := listMigrations(files)
+				if err == nil || !strings.Contains(err.Error(), "invalid migration filename") {
+					t.Errorf("listMigrations with %q: err = %v, want invalid migration filename", bad, err)
 				}
 			})
 		}
@@ -132,16 +136,16 @@ func TestListMigrations(t *testing.T) {
 	})
 }
 
-// ---- Postgres integration tests (opt-in: set DATABASE_URL) ----
+// ---- Postgres integration tests (opt-in: set TEST_DATABASE_URL) ----
 
-// newTestPool returns a pool whose search_path is a fresh, uniquely named schema.
-// The schema is dropped when the test ends. Skips unless DATABASE_URL is set.
-func newTestPool(t *testing.T) *pgxpool.Pool {
+// testDatabaseURLEnv is separate from the service's DATABASE_URL, so an exported
+// production URL never makes these tests run against that database by accident.
+const testDatabaseURLEnv = "TEST_DATABASE_URL"
+
+// newTestPool returns a pool whose search_path starts with a fresh, uniquely named
+// schema. The schema is dropped when the test ends.
+func newTestPool(t *testing.T, url string) *pgxpool.Pool {
 	t.Helper()
-	url := os.Getenv("DATABASE_URL")
-	if url == "" {
-		t.Skip("set DATABASE_URL to run Postgres integration tests")
-	}
 	ctx := t.Context()
 
 	// Unique schema name: test_<16 hex chars>.
@@ -157,40 +161,44 @@ func newTestPool(t *testing.T) *pgxpool.Pool {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(admin.Close)
+
 	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+quoted); err != nil {
-		admin.Close()
 		t.Fatal(err)
 	}
-
-	// Test pool: every unqualified table name resolves to the new schema.
-	cfg, err := pgxpool.ParseConfig(url)
-	if err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-	cfg.ConnConfig.RuntimeParams["search_path"] = schema
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
-	if err != nil {
-		admin.Close()
-		t.Fatal(err)
-	}
-
+	// Registered right after CREATE, so the schema is dropped even if the setup below fails.
+	// Cleanups run in reverse order: pool.Close, then this DROP, then admin.Close.
 	t.Cleanup(func() {
-		pool.Close()
 		// t.Context() is already canceled here, so use Background.
 		if _, err := admin.Exec(context.Background(), "DROP SCHEMA "+quoted+" CASCADE"); err != nil {
 			t.Errorf("drop schema %s: %v", schema, err)
 		}
-		admin.Close()
 	})
+
+	// Test pool: new tables go to the first schema on the path. public stays on the
+	// path so extension types (e.g. pgvector's vector) resolve like in production.
+	cfg, err := pgxpool.ParseConfig(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
 	return pool
 }
 
-// tableExists reports whether name resolves to a table on the pool's search_path.
+// tableExists reports whether table name exists in the test schema itself.
+// It checks current_schema() only, so a table of the same name in public can't make it pass.
 func tableExists(t *testing.T, pool *pgxpool.Pool, name string) bool {
 	t.Helper()
 	var exists bool
-	if err := pool.QueryRow(t.Context(), "SELECT to_regclass($1) IS NOT NULL", name).Scan(&exists); err != nil {
+	err := pool.QueryRow(t.Context(),
+		"SELECT to_regclass(quote_ident(current_schema()) || '.' || quote_ident($1)) IS NOT NULL",
+		name).Scan(&exists)
+	if err != nil {
 		t.Fatalf("check table %s: %v", name, err)
 	}
 	return exists
@@ -211,8 +219,15 @@ func appliedVersions(t *testing.T, pool *pgxpool.Pool) []string {
 }
 
 func TestMigrateIntegration(t *testing.T) {
+	url := os.Getenv(testDatabaseURLEnv)
+	if url == "" {
+		t.Skip("set " + testDatabaseURLEnv + " to run Postgres integration tests")
+	}
+
+	// Each subtest gets its own schema, so they can safely run in parallel.
 	t.Run("applies embedded migrations", func(t *testing.T) {
-		pool := newTestPool(t)
+		t.Parallel()
+		pool := newTestPool(t, url)
 		ctx := t.Context()
 
 		if err := Migrate(ctx, pool, migrations.FS); err != nil {
@@ -227,7 +242,8 @@ func TestMigrateIntegration(t *testing.T) {
 	})
 
 	t.Run("second run is a no-op", func(t *testing.T) {
-		pool := newTestPool(t)
+		t.Parallel()
+		pool := newTestPool(t, url)
 		ctx := t.Context()
 
 		for i := range 2 {
@@ -241,7 +257,8 @@ func TestMigrateIntegration(t *testing.T) {
 	})
 
 	t.Run("failing migration rolls back and earlier ones stay applied", func(t *testing.T) {
-		pool := newTestPool(t)
+		t.Parallel()
+		pool := newTestPool(t, url)
 		ctx := t.Context()
 		files := fstest.MapFS{
 			"001_ok.sql":     {Data: []byte("CREATE TABLE a (id int); CREATE TABLE b (id int);")}, // also proves multi-statement Exec
@@ -268,8 +285,29 @@ func TestMigrateIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid file fails before touching the database", func(t *testing.T) {
+		t.Parallel()
+		pool := newTestPool(t, url)
+		ctx := t.Context()
+		files := fstest.MapFS{
+			"001_ok.sql":  {Data: []byte("CREATE TABLE a (id int);")},
+			"002-bad.sql": {Data: []byte("CREATE TABLE b (id int);")},
+		}
+
+		if err := Migrate(ctx, pool, files); err == nil {
+			t.Fatal("Migrate succeeded, want an invalid filename error")
+		}
+		if tableExists(t, pool, "schema_migrations") {
+			t.Error("schema_migrations was created although the files were invalid")
+		}
+		if tableExists(t, pool, "a") {
+			t.Error("table a was created although the files were invalid")
+		}
+	})
+
 	t.Run("CHECK violation is a class-23 error with a named constraint", func(t *testing.T) {
-		pool := newTestPool(t)
+		t.Parallel()
+		pool := newTestPool(t, url)
 		ctx := t.Context()
 		if err := Migrate(ctx, pool, migrations.FS); err != nil {
 			t.Fatal(err)
