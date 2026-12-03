@@ -294,8 +294,9 @@ func TestMigrateIntegration(t *testing.T) {
 			"002-bad.sql": {Data: []byte("CREATE TABLE b (id int);")},
 		}
 
-		if err := Migrate(ctx, pool, files); err == nil {
-			t.Fatal("Migrate succeeded, want an invalid filename error")
+		err := Migrate(ctx, pool, files)
+		if err == nil || !strings.Contains(err.Error(), "invalid migration filename") {
+			t.Fatalf("err = %v, want invalid migration filename", err)
 		}
 		if tableExists(t, pool, "schema_migrations") {
 			t.Error("schema_migrations was created although the files were invalid")
