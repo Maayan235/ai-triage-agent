@@ -19,16 +19,17 @@ func TestLoadConfig(t *testing.T) {
 		if !slices.Equal(cfg.Brokers, []string{"127.0.0.1:9092"}) {
 			t.Errorf("Brokers = %v, want [127.0.0.1:9092]", cfg.Brokers)
 		}
-		if cfg.Topic != "raw-events" || cfg.Group != "ingest" {
-			t.Errorf("Topic, Group = %q, %q; want raw-events, ingest", cfg.Topic, cfg.Group)
+		if cfg.Topic != "raw-events" || cfg.Group != "ingest" || cfg.DLQTopic != "dlq" {
+			t.Errorf("Topic, Group, DLQTopic = %q, %q, %q; want raw-events, ingest, dlq", cfg.Topic, cfg.Group, cfg.DLQTopic)
 		}
 	})
 
 	t.Run("each variable overrides its default", func(t *testing.T) {
 		cfg, err := loadConfig(env(map[string]string{
-			"KAFKA_BROKERS": "kafka:19092",
-			"KAFKA_TOPIC":   "other-events",
-			"KAFKA_GROUP":   "ingest-test",
+			"KAFKA_BROKERS":   "kafka:19092",
+			"KAFKA_TOPIC":     "other-events",
+			"KAFKA_GROUP":     "ingest-test",
+			"KAFKA_DLQ_TOPIC": "dlq-test",
 		}))
 		if err != nil {
 			t.Fatal(err)
@@ -36,8 +37,9 @@ func TestLoadConfig(t *testing.T) {
 		if !slices.Equal(cfg.Brokers, []string{"kafka:19092"}) {
 			t.Errorf("Brokers = %v, want [kafka:19092]", cfg.Brokers)
 		}
-		if cfg.Topic != "other-events" || cfg.Group != "ingest-test" {
-			t.Errorf("Topic, Group = %q, %q; want other-events, ingest-test", cfg.Topic, cfg.Group)
+		if cfg.Topic != "other-events" || cfg.Group != "ingest-test" || cfg.DLQTopic != "dlq-test" {
+			t.Errorf("Topic, Group, DLQTopic = %q, %q, %q; want other-events, ingest-test, dlq-test",
+				cfg.Topic, cfg.Group, cfg.DLQTopic)
 		}
 	})
 

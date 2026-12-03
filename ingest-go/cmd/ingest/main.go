@@ -1,7 +1,8 @@
 // Command ingest consumes security events from Kafka.
 //
-// Step 4: it only logs each record and commits offsets by hand. Validation (step 5)
-// and storing plus dispatch (step 6) plug into handle without changing the loop.
+// Each record is checked (schema version, decode, validate). Bad records go to the
+// dead-letter topic with the reason attached; valid ones are logged for now (step 6
+// stores them and sends triage jobs). Offsets are committed by hand after each batch.
 package main
 
 import (
@@ -53,7 +54,11 @@ func run(ctx context.Context, getenv func(string) string) error {
 	// Close leaves the group cleanly, so other members get its partitions right away.
 	defer client.Close()
 
-	slog.Info("ingest started", "brokers", cfg.Brokers, "topic", cfg.Topic, "group", cfg.Group)
+	// The same client consumes and produces (DLQ). Its producer defaults fit:
+	// idempotent, acks=all.
+	in := &ingester{producer: client, dlqTopic: cfg.DLQTopic, now: time.Now}
+
+	slog.Info("ingest started", "brokers", cfg.Brokers, "topic", cfg.Topic, "group", cfg.Group, "dlq_topic", cfg.DLQTopic)
 
 	for {
 		fetches := client.PollFetches(ctx)
@@ -68,7 +73,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 			slog.Error("fetch error", "topic", topic, "partition", partition, "err", err)
 		})
 
-		done, handleErr := processBatch(ctx, fetches)
+		done, handleErr := in.processBatch(ctx, fetches)
 		commitErr := commit(ctx, client, done)
 		client.AllowRebalance()
 
@@ -89,13 +94,19 @@ func run(ctx context.Context, getenv func(string) string) error {
 
 // processBatch handles records in order and stops at the first failure or on shutdown.
 // done is therefore a complete prefix: committing it can never skip an unhandled record.
-func processBatch(ctx context.Context, fetches kgo.Fetches) (done []*kgo.Record, err error) {
+func (in *ingester) processBatch(ctx context.Context, fetches kgo.Fetches) (done []*kgo.Record, err error) {
 	for iter := fetches.RecordIter(); !iter.Done(); {
 		if ctx.Err() != nil {
 			return done, nil // shutting down: commit what's finished, the rest is read again later
 		}
 		rec := iter.Next()
-		if err := handle(ctx, rec); err != nil {
+		if err := in.handle(ctx, rec); err != nil {
+			if ctx.Err() != nil {
+				// Ctrl-C arrived during handle (for example during the DLQ produce). That's a
+				// normal shutdown, not a failure: the record isn't committed and is read again
+				// on the next start.
+				return done, nil
+			}
 			return done, fmt.Errorf("handle %s/%d@%d: %w", rec.Topic, rec.Partition, rec.Offset, err)
 		}
 		done = append(done, rec)
@@ -116,28 +127,4 @@ func commit(ctx context.Context, client *kgo.Client, done []*kgo.Record) error {
 		return fmt.Errorf("commit offsets: %w", err)
 	}
 	return nil
-}
-
-// handle processes one record. In step 4 it only logs it.
-func handle(ctx context.Context, rec *kgo.Record) error {
-	slog.InfoContext(ctx, "record",
-		"topic", rec.Topic,
-		"partition", rec.Partition,
-		"offset", rec.Offset,
-		"key", string(rec.Key),
-		"value_bytes", len(rec.Value),
-		"schema_version", header(rec, "schema_version"),
-		"timestamp", rec.Timestamp.UTC(),
-	)
-	return nil
-}
-
-// header returns the value of the first header named key, or "" if there is none.
-func header(rec *kgo.Record, key string) string {
-	for _, h := range rec.Headers {
-		if h.Key == key {
-			return string(h.Value)
-		}
-	}
-	return ""
 }

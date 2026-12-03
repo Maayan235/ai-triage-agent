@@ -1,0 +1,147 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kfake"
+	"github.com/twmb/franz-go/pkg/kgo"
+)
+
+// TestRunWithFakeKafka runs the real loop against an in-process fake cluster:
+// valid records are committed, the bad one lands in the DLQ, and run stops quickly
+// on cancel (the regression test for the AllowRebalance hang from step 4).
+func TestRunWithFakeKafka(t *testing.T) {
+	cluster, err := kfake.NewCluster(
+		kfake.NumBrokers(1),
+		kfake.SeedTopics(3, "raw-events"),
+		kfake.SeedTopics(1, "dlq"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cluster.Close()
+	addrs := cluster.ListenAddrs()
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(addrs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx := t.Context()
+
+	// run validates against time.Now, so the events are a minute old.
+	ts := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	valid := func(id, user string) string {
+		return fmt.Sprintf(`{"event_id":%q,"timestamp":%q,"event_type":"login_success","user":%q,`+
+			`"src_ip":"198.51.100.32","dst_ip":null,"country":"BR","details":{}}`, id, ts, user)
+	}
+	input := []*kgo.Record{
+		{Topic: "raw-events", Key: []byte("ana"), Value: []byte(valid("0b6f7c1e-3a52-4d6e-9f0a-1c2b3d4e5f60", "ana")), Headers: []kgo.RecordHeader{schemaV1}},
+		{Topic: "raw-events", Key: []byte("ben"), Value: []byte(valid("1c7a8d2f-4b63-4e7f-8a1b-2d3c4e5f6a71", "ben")), Headers: []kgo.RecordHeader{schemaV1}},
+		{Topic: "raw-events", Key: []byte("bad"), Value: []byte("not json"), Headers: []kgo.RecordHeader{schemaV1}},
+	}
+	if err := client.ProduceSync(ctx, input...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- run(runCtx, env(map[string]string{"KAFKA_BROKERS": strings.Join(addrs, ",")}))
+	}()
+
+	// 1. The bad record reaches the DLQ.
+	dlq := readDLQ(t, addrs, 1, 15*time.Second)
+	if got := headerMap(dlq[0])["dlq.stage"]; got != stageDecode || string(dlq[0].Value) != "not json" {
+		t.Errorf("DLQ record: stage %q, value %q; want decode and the original value", got, dlq[0].Value)
+	}
+
+	// 2. All three records are committed. Waiting for this before cancelling avoids a
+	// race: cancelling mid-batch would (correctly) leave records uncommitted.
+	waitForCommits(t, kadm.NewClient(client), "ingest", "raw-events", 15*time.Second)
+
+	// 3. Shutdown is quick and clean.
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Errorf("run returned %v after cancel, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not return within 5s of cancel (shutdown hang)")
+	}
+}
+
+// readDLQ reads want records from the dlq topic, failing after timeout.
+func readDLQ(t *testing.T, addrs []string, want int, timeout time.Duration) []*kgo.Record {
+	t.Helper()
+	reader, err := kgo.NewClient(
+		kgo.SeedBrokers(addrs...),
+		kgo.ConsumeTopics("dlq"),
+		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	var got []*kgo.Record
+	for len(got) < want {
+		fetches := reader.PollFetches(ctx)
+		if ctx.Err() != nil {
+			t.Fatalf("got %d DLQ records within %v, want %d", len(got), timeout, want)
+		}
+		fetches.EachRecord(func(r *kgo.Record) { got = append(got, r) })
+	}
+	return got
+}
+
+// waitForCommits waits until the group's committed offset equals the end offset on
+// every partition of topic.
+func waitForCommits(t *testing.T, adm *kadm.Client, group, topic string, timeout time.Duration) {
+	t.Helper()
+	ctx := t.Context()
+	ends, err := adm.ListEndOffsets(ctx, topic)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(timeout)
+	for {
+		committed, err := adm.FetchOffsets(ctx, group)
+		missing := 0
+		if err != nil {
+			missing = -1
+		} else {
+			ends.Each(func(end kadm.ListedOffset) {
+				// An empty partition never gets a commit, so "no commit" counts as offset 0.
+				var at int64
+				if c, ok := committed.Lookup(end.Topic, end.Partition); ok {
+					if c.Err != nil {
+						missing++
+						return
+					}
+					at = c.At
+				}
+				if at != end.Offset {
+					missing++
+				}
+			})
+		}
+		if missing == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("offsets not committed to the end of %s within %v (fetch err: %v)", topic, timeout, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}

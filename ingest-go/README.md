@@ -18,8 +18,9 @@ Done:
 - **Event store** (`internal/store`): `InsertEvent` with dedupe by `event_id` (a duplicate
   keeps the first version), `TriageStatus`, and an idempotent `MarkEnqueued`.
 
-Next: the Kafka consumer (`cmd/ingest`). It already consumes `raw-events` and commits offsets
-by hand; validation, storage, the dead-letter queue and triage jobs come next.
+Next: the Kafka consumer (`cmd/ingest`). It already consumes `raw-events`, commits offsets by
+hand, validates each record and sends bad ones to the `dlq` topic with the reason in `dlq.*`
+headers. Storing valid events and sending triage jobs come next.
 
 ## Running tests
 

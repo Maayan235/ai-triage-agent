@@ -11,13 +11,15 @@ const (
 	defaultBrokers = "127.0.0.1:9092"
 	defaultTopic   = "raw-events"
 	defaultGroup   = "ingest"
+	defaultDLQ     = "dlq"
 )
 
 // Config holds the settings ingest reads from the environment.
 type Config struct {
-	Brokers []string // KAFKA_BROKERS, comma-separated
-	Topic   string   // KAFKA_TOPIC
-	Group   string   // KAFKA_GROUP
+	Brokers  []string // KAFKA_BROKERS, comma-separated
+	Topic    string   // KAFKA_TOPIC
+	Group    string   // KAFKA_GROUP
+	DLQTopic string   // KAFKA_DLQ_TOPIC
 }
 
 // loadConfig builds a Config from getenv. main passes os.Getenv; tests pass a map lookup,
@@ -28,9 +30,10 @@ func loadConfig(getenv func(string) string) (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		Brokers: brokers,
-		Topic:   valueOr(getenv("KAFKA_TOPIC"), defaultTopic),
-		Group:   valueOr(getenv("KAFKA_GROUP"), defaultGroup),
+		Brokers:  brokers,
+		Topic:    valueOr(getenv("KAFKA_TOPIC"), defaultTopic),
+		Group:    valueOr(getenv("KAFKA_GROUP"), defaultGroup),
+		DLQTopic: valueOr(getenv("KAFKA_DLQ_TOPIC"), defaultDLQ),
 	}, nil
 }
 
