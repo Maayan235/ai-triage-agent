@@ -3,9 +3,11 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -105,6 +107,7 @@ func applyOne(ctx context.Context, pool *pgxpool.Pool, m migration) error {
 }
 
 func listMigrations(files fs.FS) ([]migration, error) {
+	// fs.ReadDir returns entries sorted by filename; zero-padded prefixes keep version order.
 	entries, err := fs.ReadDir(files, ".")
 	if err != nil {
 		return nil, fmt.Errorf("read migrations directory: %w", err)
@@ -115,13 +118,13 @@ func listMigrations(files fs.FS) ([]migration, error) {
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, ".sql") {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".sql") {
 			continue
 		}
 
 		matches := migrationFilePattern.FindStringSubmatch(name)
 		if matches == nil {
-			return nil, fmt.Errorf("invalid migration filename %q: must match ^\\d{3}_[a-z0-9_]+\\.sql$", name)
+			return nil, fmt.Errorf("invalid migration filename %q: must match %s", name, migrationFilePattern.String())
 		}
 		version := matches[1]
 
@@ -134,12 +137,20 @@ func listMigrations(files fs.FS) ([]migration, error) {
 		if err != nil {
 			return nil, fmt.Errorf("read migration %s: %w", name, err)
 		}
+		sqlText := string(data)
+		if strings.TrimSpace(sqlText) == "" {
+			return nil, fmt.Errorf("migration %s: file is empty", name)
+		}
 
 		result = append(result, migration{
 			version: version,
 			name:    name,
-			sql:     string(data),
+			sql:     sqlText,
 		})
+	}
+
+	if len(result) == 0 {
+		return nil, errors.New("no migrations found")
 	}
 
 	return result, nil
