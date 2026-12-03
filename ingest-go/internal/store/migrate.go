@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
-	"path/filepath"
+	"path"
 	"regexp"
 	"strings"
 
@@ -28,7 +28,13 @@ type migration struct {
 // would race, and a rolling deploy could run old code against a new schema — so move this to
 // a separate step (Kubernetes Job / Helm pre-upgrade hook) before scaling out.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, files fs.FS) error {
-	_, err := pool.Exec(ctx, `
+	// Validate the files first: a bad file must fail before anything is written to the database.
+	migs, err := listMigrations(files)
+	if err != nil {
+		return err
+	}
+
+	_, err = pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    text PRIMARY KEY,
 			applied_at timestamptz NOT NULL DEFAULT now()
@@ -36,11 +42,6 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, files fs.FS) error {
 	`)
 	if err != nil {
 		return fmt.Errorf("create schema_migrations table: %w", err)
-	}
-
-	migs, err := listMigrations(files)
-	if err != nil {
-		return err
 	}
 
 	applied, err := loadAppliedVersions(ctx, pool)
@@ -118,7 +119,7 @@ func listMigrations(files fs.FS) ([]migration, error) {
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if entry.IsDir() || !strings.EqualFold(filepath.Ext(name), ".sql") {
+		if entry.IsDir() || !strings.EqualFold(path.Ext(name), ".sql") {
 			continue
 		}
 
