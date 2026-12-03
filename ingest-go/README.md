@@ -15,8 +15,11 @@ Done:
   constraints that mirror the Go validation.
 - **`Migrate`** (`internal/store`): records applied versions in `schema_migrations`, runs each
   file in its own transaction, and validates all files before any database write.
+- **Event store** (`internal/store`): `InsertEvent` with dedupe by `event_id` (a duplicate
+  keeps the first version), `TriageStatus`, and an idempotent `MarkEnqueued`.
 
-Next: the event store functions (insert with dedupe, triage status updates).
+Next: the Kafka consumer (`cmd/ingest`). It already consumes `raw-events` and commits offsets
+by hand; validation, storage, the dead-letter queue and triage jobs come next.
 
 ## Running tests
 
