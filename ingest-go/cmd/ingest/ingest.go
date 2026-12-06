@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -24,6 +25,7 @@ const (
 	stageValidate = "validate"
 
 	// DLQ headers added next to the original ones.
+	dlqHeaderPrefix       = "dlq."
 	hdrDLQStage           = "dlq.stage"
 	hdrDLQError           = "dlq.error"
 	hdrDLQSourceTopic     = "dlq.source_topic"
@@ -47,6 +49,9 @@ type ingester struct {
 	producer producer
 	dlqTopic string
 	now      func() time.Time
+	// log is injected instead of using the global slog, so a test can pass a logger
+	// that writes to a buffer and check what was logged. run passes slog.Default().
+	log *slog.Logger
 }
 
 // handle checks one record.
@@ -60,7 +65,7 @@ func (in *ingester) handle(ctx context.Context, rec *kgo.Record) error {
 	v, stage, err := checkRecord(rec, now)
 	if err == nil {
 		// Step 6 stores the event and sends the triage job here.
-		slog.InfoContext(ctx, "valid event",
+		in.log.InfoContext(ctx, "valid event",
 			"partition", rec.Partition,
 			"offset", rec.Offset,
 			"event_id", v.EventID,
@@ -70,11 +75,11 @@ func (in *ingester) handle(ctx context.Context, rec *kgo.Record) error {
 		return nil
 	}
 
-	slog.WarnContext(ctx, "invalid record, sending to DLQ",
+	in.log.WarnContext(ctx, "invalid record, sending to DLQ",
 		"partition", rec.Partition,
 		"offset", rec.Offset,
 		"stage", stage,
-		"err", err,
+		"err", capString(err.Error(), maxDLQErrorBytes), // same cap as the header, same reason
 	)
 	// ProduceSync waits for Kafka's ack, so the commit after the batch means
 	// "this record is either handled or safely in the DLQ".
@@ -107,12 +112,17 @@ func checkRecord(rec *kgo.Record, now time.Time) (event.Validated, string, error
 }
 
 // dlqRecord builds the dead-letter record. Key and value are the original bytes, so a
-// fixed message can be replayed later. The original headers are kept, and the dlq.*
-// headers say why it failed and where it came from. Source topic, partition and offset
+// fixed message can be replayed later. The original headers are kept, except old dlq.*
+// headers from an earlier failure (a replayed DLQ record), and new dlq.* headers say
+// why it failed and where it came from. Source topic, partition and offset
 // identify the original message, which lets a DLQ reader dedupe a repeated write.
 func dlqRecord(rec *kgo.Record, topic, stage string, err error, now time.Time) *kgo.Record {
 	headers := make([]kgo.RecordHeader, 0, len(rec.Headers)+6)
-	headers = append(headers, rec.Headers...)
+	for _, h := range rec.Headers {
+		if !strings.HasPrefix(h.Key, dlqHeaderPrefix) {
+			headers = append(headers, h)
+		}
+	}
 	headers = append(headers,
 		kgo.RecordHeader{Key: hdrDLQStage, Value: []byte(stage)},
 		kgo.RecordHeader{Key: hdrDLQError, Value: []byte(capString(err.Error(), maxDLQErrorBytes))},
@@ -130,16 +140,19 @@ func dlqRecord(rec *kgo.Record, topic, stage string, err error, now time.Time) *
 }
 
 // capString returns s cut to at most maxBytes, including a truncation marker,
-// without splitting a UTF-8 character.
+// without splitting a UTF-8 character. Only a character split by the cut itself is
+// backed over; invalid bytes elsewhere in s don't matter.
 func capString(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	cut := s[:maxBytes-len(truncatedSuffix)]
-	for len(cut) > 0 && !utf8.ValidString(cut) {
-		cut = cut[:len(cut)-1]
+	cut := maxBytes - len(truncatedSuffix)
+	// s[cut] is the first byte dropped. While it continues a character, the cut is
+	// inside that character, so move back to its first byte.
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
 	}
-	return cut + truncatedSuffix
+	return s[:cut] + truncatedSuffix
 }
 
 // headerValue returns the first header named key, and whether it exists.

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +32,9 @@ func (f *fakeProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.Pro
 }
 
 var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+
+// discardLog is for tests that don't look at the log output.
+var discardLog = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 // validEvent is a valid event one hour before testNow.
 const validEvent = `{"event_id":"ad3c2d6d-1a3d-4fa7-bc89-60a923b8c1e9","timestamp":"2026-12-03T11:00:00.000Z",` +
@@ -93,11 +98,15 @@ func TestDLQRecordCapsError(t *testing.T) {
 	for name, long := range map[string]string{
 		"ascii":     strings.Repeat("x", 5000),
 		"multibyte": strings.Repeat("é", 3000), // 2 bytes each: the cut must not split one
+		"3-byte":    "a" + strings.Repeat("€", 2000),
 	} {
 		t.Run(name, func(t *testing.T) {
 			got := headerMap(dlqRecord(newRecord("x"), "dlq", stageValidate, errors.New(long), testNow))["dlq.error"]
 			if len(got) > maxDLQErrorBytes {
 				t.Errorf("dlq.error is %d bytes, want at most %d", len(got), maxDLQErrorBytes)
+			}
+			if len(got) < maxDLQErrorBytes-4 {
+				t.Errorf("dlq.error is only %d bytes; the cut should keep almost %d", len(got), maxDLQErrorBytes)
 			}
 			if !utf8.ValidString(got) {
 				t.Error("dlq.error is not valid UTF-8 after the cut")
@@ -106,6 +115,41 @@ func TestDLQRecordCapsError(t *testing.T) {
 				t.Errorf("dlq.error = %.40q…, want the start of the error plus %q", got, truncatedSuffix)
 			}
 		})
+	}
+}
+
+// An invalid byte early in the error must not make the cut throw away almost everything
+// (a bug found in review: the old loop re-validated the whole prefix).
+func TestCapStringKeepsTextAfterInvalidByte(t *testing.T) {
+	s := "bad byte \xff " + strings.Repeat("x", 2000)
+	got := capString(s, maxDLQErrorBytes)
+	if len(got) < maxDLQErrorBytes-4 || len(got) > maxDLQErrorBytes {
+		t.Errorf("capString kept %d bytes, want close to %d", len(got), maxDLQErrorBytes)
+	}
+}
+
+// A replayed DLQ record that fails again gets one fresh set of dlq.* headers, not two.
+func TestDLQRecordReplacesOldDLQHeaders(t *testing.T) {
+	src := newRecord("not json", schemaV1,
+		kgo.RecordHeader{Key: "dlq.stage", Value: []byte("validate")},
+		kgo.RecordHeader{Key: "dlq.source_offset", Value: []byte("7")},
+	)
+	got := dlqRecord(src, "dlq", stageDecode, errors.New("boom"), testNow)
+
+	count := map[string]int{}
+	for _, h := range got.Headers {
+		count[h.Key]++
+	}
+	for _, k := range []string{"dlq.stage", "dlq.error", "dlq.source_topic", "dlq.source_partition", "dlq.source_offset", "dlq.failed_at"} {
+		if count[k] != 1 {
+			t.Errorf("header %s appears %d times, want 1", k, count[k])
+		}
+	}
+	if count["schema_version"] != 1 {
+		t.Error("the non-DLQ header schema_version was dropped")
+	}
+	if h := headerMap(got); h["dlq.stage"] != "decode" || h["dlq.source_offset"] != "41" {
+		t.Errorf("dlq.stage, dlq.source_offset = %q, %q; want the new values decode, 41", h["dlq.stage"], h["dlq.source_offset"])
 	}
 }
 
@@ -126,7 +170,7 @@ func TestHandle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeProducer{}
-			in := &ingester{producer: fake, dlqTopic: "dlq", now: func() time.Time { return testNow }}
+			in := &ingester{producer: fake, dlqTopic: "dlq", now: func() time.Time { return testNow }, log: discardLog}
 			rec := newRecord(tc.value, tc.headers...)
 
 			if err := in.handle(t.Context(), rec); err != nil {
@@ -155,10 +199,42 @@ func TestHandle(t *testing.T) {
 
 func TestHandleProducerFailure(t *testing.T) {
 	down := errors.New("broker down")
-	in := &ingester{producer: &fakeProducer{err: down}, dlqTopic: "dlq", now: func() time.Time { return testNow }}
+	in := &ingester{producer: &fakeProducer{err: down}, dlqTopic: "dlq", now: func() time.Time { return testNow }, log: discardLog}
 
 	err := in.handle(t.Context(), newRecord("not json", schemaV1))
 	if !errors.Is(err, down) {
 		t.Errorf("handle err = %v, want it to wrap %v", err, down)
+	}
+}
+
+// The "invalid record" log line caps the error like the dlq.error header does: an
+// attacker-sized field would otherwise become an equally big log line.
+func TestHandleCapsLoggedError(t *testing.T) {
+	var buf bytes.Buffer
+	in := &ingester{
+		producer: &fakeProducer{},
+		dlqTopic: "dlq",
+		now:      func() time.Time { return testNow },
+		log:      slog.New(slog.NewTextHandler(&buf, nil)),
+	}
+	// Strict decoding rejects an unknown field and quotes its name in the error,
+	// so a 5,000-byte field name makes a 5,000-byte error.
+	longField := strings.Repeat("x", 5000)
+	value := strings.Replace(validEvent, `"user"`, `"`+longField+`":1,"user"`, 1)
+
+	if err := in.handle(t.Context(), newRecord(value, schemaV1)); err != nil {
+		t.Fatalf("handle returned %v, want nil", err)
+	}
+
+	out := buf.String()
+	if !strings.Contains(out, "invalid record") {
+		t.Fatalf("no invalid-record line was logged; got %q", out)
+	}
+	if !strings.Contains(out, truncatedSuffix) {
+		t.Errorf("logged error was not truncated (no %q in the line)", truncatedSuffix)
+	}
+	// The capped error plus the line's other fields (time, level, msg, partition...).
+	if limit := maxDLQErrorBytes + 300; len(out) > limit {
+		t.Errorf("log line is %d bytes, want at most %d", len(out), limit)
 	}
 }

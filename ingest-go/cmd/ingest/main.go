@@ -56,7 +56,7 @@ func run(ctx context.Context, getenv func(string) string) error {
 
 	// The same client consumes and produces (DLQ). Its producer defaults fit:
 	// idempotent, acks=all.
-	in := &ingester{producer: client, dlqTopic: cfg.DLQTopic, now: time.Now}
+	in := &ingester{producer: client, dlqTopic: cfg.DLQTopic, now: time.Now, log: slog.Default()}
 
 	slog.Info("ingest started", "brokers", cfg.Brokers, "topic", cfg.Topic, "group", cfg.Group, "dlq_topic", cfg.DLQTopic)
 
