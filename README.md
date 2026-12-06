@@ -17,21 +17,28 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
            │  Kafka topic: raw-events
            ▼
  ┌────────────────────┐
- │  Ingest service    │  Go · validate, dedupe by event_id      ──► dlq (invalid events)
+ │  Ingest service    │  Go · validate, dedupe by event_id, store ──► dlq (invalid events)
  └─────────┬──────────┘
-           │  store                        Kafka topic: triage-jobs
-           ▼                                          │
- ┌────────────────────┐                               ▼
- │   PostgreSQL +     │◄──── event history ────┌────────────────────┐
- │   pgvector         │◄──── MITRE ATT&CK ─────│  Triage agent      │  Python · LangGraph
- └────────────────────┘      (RAG)             │  tools + reasoning │  LLM (free-tier API)
-                                               └─────────┬──────────┘
-                                                         │  severity, reason, action
-                                                         ▼
-                                               ┌────────────────────┐
-                                               │  API               │  FastAPI
-                                               └────────────────────┘
+           │  Kafka topic: triage-jobs
+           ▼
+ ┌────────────────────┐  POST /classify  ┌────────────────────┐
+ │  Classify worker   │ ───────────────► │  Classifier        │  FastAPI · keyword stub,
+ │  Go · retries,     │                  │  service           │  later DistilBERT (ONNX)
+ │  circuit breaker   │ ──► classify-dlq └────────────────────┘
+ └─────────┬──────────┘
+           │  escalate: severity ≥ medium or low confidence
+           │  Kafka topic: agent-jobs
+           ▼
+ ┌────────────────────┐
+ │  Triage agent      │  Python · LangGraph, tools + reasoning, LLM (free-tier API)
+ └─────────┬──────────┘
+           │  severity, reason, action
+           ▼
+ ┌────────────────────┐
+ │  API               │  FastAPI
+ └────────────────────┘
 
+ PostgreSQL + pgvector: events, classifier verdicts, event history and MITRE ATT&CK (RAG)
  Observability: Prometheus + Grafana · Deploy: docker compose → Kubernetes (kind) + Helm
 ```
 
@@ -41,10 +48,12 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
 | --- | --- | --- |
 | Event generator | Python, Kafka | Produces synthetic security events, with ground-truth labels kept separately for evals |
 | Ingest service | Go, Kafka | Consumes raw events, validates them, dedupes by `event_id`, stores them, sends triage jobs |
-| Storage + retrieval | PostgreSQL, pgvector | Stores events and embeddings; retrieves event history and MITRE ATT&CK techniques (RAG) |
-| Triage agent | Python, LangGraph, LLM API | Multi-step agent: calls tools, retrieves context, returns severity, reason and recommended action |
+| Classify worker | Go, Kafka | Sends each triage job to the classifier with timeouts, retries and a circuit breaker; stores the verdict; escalates serious or uncertain events to the agent |
+| Classifier service | Python, FastAPI | `POST /classify` returns severity, confidence and model version. A keyword-rule stub first, then DistilBERT fine-tuned with PyTorch and served with ONNX Runtime |
+| Storage + retrieval | PostgreSQL, pgvector | Stores events, verdicts and embeddings; retrieves event history and MITRE ATT&CK techniques (RAG) |
+| Triage agent | Python, LangGraph, LLM API | Multi-step agent for escalated events: calls tools, retrieves context, returns severity, reason and recommended action |
 | API | FastAPI | Exposes triage results |
-| Evaluation | Python | Golden dataset of labeled events; measures accuracy and consistency of verdicts |
+| Evaluation | Python | Labeled events from the generator; classifier metrics (macro-F1, per-class precision/recall, confusion matrix, latency) with a model comparison mode, and agent evals |
 | Observability | Prometheus, Grafana | Metrics for throughput, latency and verdicts |
 | Deployment | docker compose, kind, Helm | Local dev stack, then Kubernetes |
 | CI | GitHub Actions | Runs tests and the evaluation suite on every change |
@@ -55,19 +64,24 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
 - [x] Local environment (Docker via Colima)
 - [x] Kafka + PostgreSQL/pgvector with Docker Compose
 - [x] Sample event generator (synthetic security events)
-- [ ] Go ingest service: consume, validate, dedupe, store (in progress: validation and schema migrations done; next: event store)
+- [ ] Go ingest service: consume, validate, dedupe, store, send triage jobs (in progress: validation, the dead-letter queue and the event store package are done; next: wiring the store into the consumer and sending triage jobs)
+- [ ] CI pipeline: Go and Python tests on every pull request
+- [ ] Severity classifier service: FastAPI stub with keyword rules, configurable latency and failure rate
+- [ ] Classify worker: retries with backoff and jitter, timeouts, circuit breaker, `classify-dlq`, idempotent verdicts
+- [ ] Observability: Prometheus metrics, Grafana dashboard, alert rule
+- [ ] Classifier evaluation harness: macro-F1, per-class precision/recall, confusion matrix, latency, model comparison in CI
 - [ ] RAG: embeddings for event history and MITRE ATT&CK in pgvector
-- [ ] Triage agent: prompt, tool calls, structured verdict
+- [ ] Triage agent for escalated events: prompt, tool calls, structured verdict
 - [ ] Agent orchestration with LangGraph
 - [ ] FastAPI endpoint for triage results
-- [ ] Evaluation suite with a labeled golden dataset
-- [ ] Observability: Prometheus + Grafana
+- [ ] Agent evaluation suite with the labeled golden dataset
+- [ ] DistilBERT classifier: fine-tuned on Colab, exported to ONNX, compared to the stub
 - [ ] Kubernetes (kind) + Helm charts
-- [ ] CI pipeline: tests + evals on every pull request
 
 ## Design notes
 
 - **Grounded, not guessing.** The agent only reasons over retrieved events and tool results, and must cite which past events it used.
+- **Cheap model first.** A small classifier handles every event; only serious or uncertain ones reach the LLM.
 - **Measured.** A change to the prompt or model is "better" only if the evaluation suite says so.
 - **Cheap to run.** Built on a free-tier LLM API and open-source components, runnable on a laptop.
 
