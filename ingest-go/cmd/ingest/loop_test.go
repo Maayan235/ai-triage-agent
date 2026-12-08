@@ -60,7 +60,7 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := newIngester(consumer, newFakeStore(), cfg, discardLog)
+	in := newIngester(consumer, newFakeStore(nil), cfg, discardLog)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -218,7 +218,7 @@ func TestOneRecordPerPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := newIngester(consumer, newFakeStore(), cfg, discardLog)
+	in := newIngester(consumer, newFakeStore(nil), cfg, discardLog)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	loopErr := make(chan error, 1)

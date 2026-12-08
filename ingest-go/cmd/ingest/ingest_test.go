@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
@@ -19,23 +18,6 @@ import (
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/retry"
 )
 
-// fakeProducer records what handle produces, and fails every produce when err is set.
-type fakeProducer struct {
-	records []*kgo.Record
-	err     error
-}
-
-func (f *fakeProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.ProduceResults {
-	results := make(kgo.ProduceResults, 0, len(rs))
-	for _, r := range rs {
-		if f.err == nil {
-			f.records = append(f.records, r)
-		}
-		results = append(results, kgo.ProduceResult{Record: r, Err: f.err})
-	}
-	return results
-}
-
 var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
 // testIngester builds an ingester the way run does, with a fixed clock and tiny time
@@ -48,17 +30,6 @@ func testIngester(p producer, s eventStore, log *slog.Logger) *ingester {
 	in.produceTimeout = 200 * time.Millisecond
 	in.markTimeout = 200 * time.Millisecond
 	return in
-}
-
-// topicRecords returns the records produced to topic.
-func (f *fakeProducer) topicRecords(topic string) []*kgo.Record {
-	var out []*kgo.Record
-	for _, r := range f.records {
-		if r.Topic == topic {
-			out = append(out, r)
-		}
-	}
-	return out
 }
 
 // discardLog is for tests that don't look at the log output.
@@ -198,7 +169,7 @@ func TestHandle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeProducer{}
-			in := testIngester(fake, newFakeStore(), discardLog)
+			in := testIngester(fake, newFakeStore(nil), discardLog)
 			rec := newRecord(tc.value, tc.headers...)
 
 			if err := in.handle(t.Context(), rec); err != nil {
@@ -228,7 +199,7 @@ func TestHandle(t *testing.T) {
 
 func TestHandleProducerFailure(t *testing.T) {
 	down := errors.New("broker down")
-	in := testIngester(&fakeProducer{err: down}, newFakeStore(), discardLog)
+	in := testIngester(&fakeProducer{err: down}, newFakeStore(nil), discardLog)
 
 	err := in.handle(t.Context(), newRecord("not json", schemaV1))
 	if !errors.Is(err, down) {
@@ -240,7 +211,7 @@ func TestHandleProducerFailure(t *testing.T) {
 // attacker-sized field would otherwise become an equally big log line.
 func TestHandleCapsLoggedError(t *testing.T) {
 	var buf bytes.Buffer
-	in := testIngester(&fakeProducer{}, newFakeStore(), slog.New(slog.NewTextHandler(&buf, nil)))
+	in := testIngester(&fakeProducer{}, newFakeStore(nil), slog.New(slog.NewTextHandler(&buf, nil)))
 	// Strict decoding rejects an unknown field and quotes its name in the error,
 	// so a 5,000-byte field name makes a 5,000-byte error.
 	longField := strings.Repeat("x", 5000)

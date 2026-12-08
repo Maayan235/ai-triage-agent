@@ -5,24 +5,72 @@ import (
 	"fmt"
 	"uuid"
 
+	"github.com/twmb/franz-go/pkg/kgo"
+
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/store"
 )
 
-// fakeStore is an in-memory eventStore. handle calls it from one goroutine at a time,
-// and tests read it only after handle or the loop has returned, so it needs no lock.
-type fakeStore struct {
-	status map[uuid.UUID]store.TriageStatus
-	calls  []string
+// The fakes are called from one goroutine at a time (handle is sequential), and tests
+// read them only after handle or the loop has returned, so they need no lock.
+
+// callLog records the calls of a fakeStore and a fakeProducer in one list, so a test
+// can check their order, for example that the job is sent before the mark. A nil
+// *callLog records nothing.
+type callLog struct{ calls []string }
+
+func (l *callLog) add(call string) {
+	if l != nil {
+		l.calls = append(l.calls, call)
+	}
 }
 
-func newFakeStore() *fakeStore {
-	return &fakeStore{status: map[uuid.UUID]store.TriageStatus{}}
+// count returns how many times call was made.
+func (l *callLog) count(call string) int {
+	n := 0
+	for _, c := range l.calls {
+		if c == call {
+			n++
+		}
+	}
+	return n
+}
+
+// fakeStore is an in-memory eventStore.
+type fakeStore struct {
+	log    *callLog
+	status map[uuid.UUID]store.TriageStatus
+
+	// fail, when set, scripts errors: it is asked before every call with the method
+	// ("insert", "status" or "mark") and how many calls to that method came before
+	// (0 for the first). A non-nil error is returned instead of doing the call.
+	fail  func(method string, n int) error
+	calls map[string]int
+
+	// markCtxErr is ctx.Err() as MarkEnqueued saw it on its last call.
+	markCtxErr error
+}
+
+func newFakeStore(log *callLog) *fakeStore {
+	return &fakeStore{log: log, status: map[uuid.UUID]store.TriageStatus{}, calls: map[string]int{}}
+}
+
+// scripted logs the call and returns the scripted error for it, if any.
+func (f *fakeStore) scripted(method string) error {
+	f.log.add(method)
+	n := f.calls[method]
+	f.calls[method]++
+	if f.fail != nil {
+		return f.fail(method, n)
+	}
+	return nil
 }
 
 // InsertEvent behaves like ON CONFLICT DO NOTHING: an existing row is left alone.
 func (f *fakeStore) InsertEvent(_ context.Context, v event.Validated, _ store.Source) (bool, error) {
-	f.calls = append(f.calls, "insert")
+	if err := f.scripted("insert"); err != nil {
+		return false, fmt.Errorf("insert event %s: %w", v.EventID, err)
+	}
 	if _, ok := f.status[v.EventID]; ok {
 		return false, nil
 	}
@@ -31,7 +79,9 @@ func (f *fakeStore) InsertEvent(_ context.Context, v event.Validated, _ store.So
 }
 
 func (f *fakeStore) TriageStatus(_ context.Context, id uuid.UUID) (store.TriageStatus, error) {
-	f.calls = append(f.calls, "status")
+	if err := f.scripted("status"); err != nil {
+		return "", fmt.Errorf("triage status %s: %w", id, err)
+	}
 	s, ok := f.status[id]
 	if !ok {
 		return "", fmt.Errorf("triage status %s: %w", id, store.ErrNotFound)
@@ -39,11 +89,65 @@ func (f *fakeStore) TriageStatus(_ context.Context, id uuid.UUID) (store.TriageS
 	return s, nil
 }
 
-func (f *fakeStore) MarkEnqueued(_ context.Context, id uuid.UUID) error {
-	f.calls = append(f.calls, "mark")
+// MarkEnqueued also records whether its context was already done, and like the real
+// store (a pgx query) it fails when it was.
+func (f *fakeStore) MarkEnqueued(ctx context.Context, id uuid.UUID) error {
+	f.markCtxErr = ctx.Err()
+	if err := f.scripted("mark"); err != nil {
+		return fmt.Errorf("mark event %s enqueued: %w", id, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("mark event %s enqueued: %w", id, err)
+	}
 	if _, ok := f.status[id]; !ok {
 		return fmt.Errorf("mark event %s enqueued: %w", id, store.ErrNotFound)
 	}
 	f.status[id] = store.StatusEnqueued
 	return nil
+}
+
+// fakeProducer records what handle produces. Every produce is logged as
+// "produce <topic>"; only a successful one is kept in records.
+type fakeProducer struct {
+	log     *callLog
+	records []*kgo.Record
+
+	err         error                         // fails every produce
+	topicErr    map[string]error              // fails produces to one topic
+	block       map[string]bool               // blocks until ctx is done, then fails with ctx.Err()
+	cancelAfter map[string]context.CancelFunc // called right after a successful produce (Ctrl-C after the ack)
+}
+
+func (f *fakeProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults {
+	results := make(kgo.ProduceResults, 0, len(rs))
+	for _, r := range rs {
+		f.log.add("produce " + r.Topic)
+		err := f.err
+		if err == nil {
+			err = f.topicErr[r.Topic]
+		}
+		if err == nil && f.block[r.Topic] {
+			<-ctx.Done()
+			err = ctx.Err()
+		}
+		if err == nil {
+			f.records = append(f.records, r)
+			if cancel := f.cancelAfter[r.Topic]; cancel != nil {
+				cancel()
+			}
+		}
+		results = append(results, kgo.ProduceResult{Record: r, Err: err})
+	}
+	return results
+}
+
+// topicRecords returns the records produced to topic.
+func (f *fakeProducer) topicRecords(topic string) []*kgo.Record {
+	var out []*kgo.Record
+	for _, r := range f.records {
+		if r.Topic == topic {
+			out = append(out, r)
+		}
+	}
+	return out
 }
