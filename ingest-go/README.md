@@ -1,7 +1,8 @@
 # ingest-go
 
 Go service that consumes events from Kafka, validates them, dedupes by `event_id`,
-stores them in PostgreSQL (with pgvector) and dispatches triage jobs to the agent.
+stores them in PostgreSQL (with pgvector) and sends triage jobs to `triage-jobs`, which the
+classify worker (planned) reads.
 
 ## Status
 
@@ -38,6 +39,15 @@ Environment variables:
 
 ## Running
 
+First start Kafka and Postgres. In `deploy/`:
+
+```bash
+docker compose up -d --wait && docker compose wait kafka-init
+```
+
+`kafka-init` creates the topics; see `deploy/README.md`. Then, from `ingest-go/` (the
+password is in `deploy/.env`):
+
 ```bash
 DATABASE_URL='postgres://triage:<password>@127.0.0.1:5432/triage?sslmode=disable' \
   go run ./cmd/ingest
@@ -53,11 +63,17 @@ Ctrl-C (or SIGTERM) stops it cleanly.
   job is acked by Kafka (or the record is acked in the `dlq` topic). A record that fails
   is never committed, so a restart reads it again.
 - **One record per poll**, so each record is its own batch and gets its own commit.
-- **One accepted duplicate window.** For each event: insert, read the status, send the job,
-  then mark the row `enqueued`. A crash between the send and the mark sends the job again on
-  redelivery. A job is never lost, and consumers of `triage-jobs` dedupe on `event_id`.
+- **Duplicates are possible, losses are not.** For each event: insert, read the status,
+  send the job, then mark the row `enqueued`. Two kinds of duplicates can happen:
+  - **Triage jobs:** after a crash between the send and the mark, or after a send that
+    timed out but still reached Kafka, redelivery sends the job again. Consumers of
+    `triage-jobs` dedupe on `event_id`.
+  - **DLQ records:** after a crash between the DLQ ack and the offset commit, the record
+    goes to `dlq` again. Readers dedupe on the `dlq.source_topic`, `dlq.source_partition`
+    and `dlq.source_offset` headers.
 - **Postgres errors.** Transient errors (connection loss, timeouts, deadlocks) are retried
-  with backoff for up to 10 s; then the process exits without committing. Data errors
+  with backoff for up to about 13 s (a 10 s budget plus a last attempt of up to 3 s); then
+  the process exits without committing. Data errors
   (SQLSTATE classes 22 and 23) send the record to the `dlq` topic.
 
 ## Time limits
@@ -74,9 +90,11 @@ the rebalance timeout. `TestTimeBudgetFitsRebalanceTimeout` checks the sum.
 | **Worst batch** (insert, status, send, mark, commit) | **46 s** |
 | Rebalance timeout (the test requires the worst batch under 3/4 of it) | 120 s |
 
-Ctrl-C stops the loop at once and leaves the Kafka group, but the process can take up to
-about 15 s to exit if Postgres doesn't answer: pgxpool waits that long when it closes its
-connections. No events are lost.
+Shutdown (Ctrl-C or SIGTERM) usually takes well under a second. It can take up to about
+20 s if Postgres doesn't answer (finishing the mark, then pgxpool closing its connections),
+and about a minute if Kafka doesn't answer (the last commit, then leaving the group). Being
+killed instead loses nothing: an unfinished record is read again on the next start, at
+worst producing a duplicate job.
 
 ## Running tests
 
