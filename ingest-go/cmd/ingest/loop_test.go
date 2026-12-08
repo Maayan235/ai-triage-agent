@@ -3,21 +3,26 @@ package main
 import (
 	"context"
 	"fmt"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"uuid"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/store"
 )
 
 // TestLoopWithFakeKafka runs the real Kafka client and loop against an in-process fake
-// cluster: valid records are committed, the bad one lands in the DLQ, and the loop and
-// Close stop quickly on cancel (the regression test for the AllowRebalance hang from
-// step 4). It calls newKafkaClient and loop instead of run, so it needs no database.
+// cluster: each valid record gets a triage job, the bad one lands in the DLQ, all are
+// committed, and the loop and Close stop quickly on cancel (the regression test for the
+// AllowRebalance hang from step 4). It calls newKafkaClient and loop instead of run,
+// with a fake store, so it needs no database.
 func TestLoopWithFakeKafka(t *testing.T) {
 	cluster, err := kfake.NewCluster(
 		kfake.NumBrokers(1),
@@ -60,7 +65,8 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	in := newIngester(consumer, newFakeStore(nil), cfg, discardLog)
+	st := newFakeStore(nil)
+	in := newIngester(consumer, st, cfg, discardLog)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -74,16 +80,30 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	}()
 
 	// 1. The bad record reaches the DLQ.
-	dlq := readDLQ(t, addrs, 1, 15*time.Second)
+	dlq := readTopic(t, addrs, "dlq", 1, 15*time.Second)
 	if got := headerMap(dlq[0])["dlq.stage"]; got != stageDecode || string(dlq[0].Value) != "not json" {
 		t.Errorf("DLQ record: stage %q, value %q; want decode and the original value", got, dlq[0].Value)
 	}
 
-	// 2. All three records are committed. Waiting for this before cancelling avoids a
+	// 2. Each valid record gets one triage job, keyed by its user.
+	jobs := readTopic(t, addrs, "triage-jobs", 2, 15*time.Second)
+	gotJobs := map[string]string{}
+	for _, j := range jobs {
+		gotJobs[string(j.Key)] = string(j.Value)
+	}
+	wantJobs := map[string]string{
+		"ana": `{"event_id":"0b6f7c1e-3a52-4d6e-9f0a-1c2b3d4e5f60"}`,
+		"ben": `{"event_id":"1c7a8d2f-4b63-4e7f-8a1b-2d3c4e5f6a71"}`,
+	}
+	if !maps.Equal(gotJobs, wantJobs) {
+		t.Errorf("jobs = %v, want %v", gotJobs, wantJobs)
+	}
+
+	// 3. All three records are committed. Waiting for this before cancelling avoids a
 	// race: cancelling mid-batch would (correctly) leave records uncommitted.
 	waitForCommits(t, kadm.NewClient(client), "ingest", "raw-events", 15*time.Second)
 
-	// 3. Shutdown is quick and clean.
+	// 4. Shutdown is quick and clean.
 	cancel()
 	select {
 	case err := <-runErr:
@@ -93,14 +113,22 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("loop and Close did not finish within 5s of cancel (shutdown hang)")
 	}
+
+	// 5. Both events are marked, after their jobs. The loop has returned, so reading
+	// the fake store here doesn't race with it.
+	for _, id := range []string{"0b6f7c1e-3a52-4d6e-9f0a-1c2b3d4e5f60", "1c7a8d2f-4b63-4e7f-8a1b-2d3c4e5f6a71"} {
+		if got := st.status[uuid.MustParse(id)]; got != store.StatusEnqueued {
+			t.Errorf("event %s: status %q, want enqueued", id, got)
+		}
+	}
 }
 
-// readDLQ reads want records from the dlq topic, failing after timeout.
-func readDLQ(t *testing.T, addrs []string, want int, timeout time.Duration) []*kgo.Record {
+// readTopic reads want records from topic, failing after timeout.
+func readTopic(t *testing.T, addrs []string, topic string, want int, timeout time.Duration) []*kgo.Record {
 	t.Helper()
 	reader, err := kgo.NewClient(
 		kgo.SeedBrokers(addrs...),
-		kgo.ConsumeTopics("dlq"),
+		kgo.ConsumeTopics(topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	if err != nil {
@@ -114,7 +142,7 @@ func readDLQ(t *testing.T, addrs []string, want int, timeout time.Duration) []*k
 	for len(got) < want {
 		fetches := reader.PollFetches(ctx)
 		if ctx.Err() != nil {
-			t.Fatalf("got %d DLQ records within %v, want %d", len(got), timeout, want)
+			t.Fatalf("got %d records from %s within %v, want %d", len(got), topic, timeout, want)
 		}
 		fetches.EachRecord(func(r *kgo.Record) { got = append(got, r) })
 	}
