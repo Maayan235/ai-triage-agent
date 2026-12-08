@@ -75,6 +75,7 @@ func TestHandleValidEvent(t *testing.T) {
 		wantErr   error    // nil: handle must return nil; otherwise errors.Is must match
 		wantCalls []string // the exact call order; nil skips the check
 		wantJobs  int
+		maxTook   time.Duration // 0 means hangLimit
 		check     func(t *testing.T, f *handleFixture)
 	}{
 		{
@@ -204,6 +205,21 @@ func TestHandleValidEvent(t *testing.T) {
 			wantJobs:  1,
 		},
 		{
+			// markTimeout is 200 ms in tests. Without it, the mark would end only at the
+			// test AttemptTimeout (1 s), so the time limit is what catches that.
+			name:      "mark hangs: bounded by markTimeout, the row stays pending",
+			setup:     func(f *handleFixture) { f.store.blockMark = true },
+			wantErr:   context.DeadlineExceeded,
+			wantCalls: []string{insert, status, job, mark},
+			wantJobs:  1,
+			maxTook:   600 * time.Millisecond,
+			check: func(t *testing.T, f *handleFixture) {
+				if f.store.status[validEventID] != store.StatusPending {
+					t.Errorf("status = %q, want pending", f.store.status[validEventID])
+				}
+			},
+		},
+		{
 			name: "Ctrl-C right after the job's ack: the mark still runs",
 			setup: func(f *handleFixture) {
 				ctx, cancel := context.WithCancel(f.ctx)
@@ -259,8 +275,12 @@ func TestHandleValidEvent(t *testing.T) {
 			case tc.wantErr != nil && !errors.Is(err, tc.wantErr):
 				t.Fatalf("handle = %v, want an error wrapping %v", err, tc.wantErr)
 			}
-			if took > hangLimit {
-				t.Errorf("handle took %v, want under %v", took, hangLimit)
+			limit := tc.maxTook
+			if limit == 0 {
+				limit = hangLimit
+			}
+			if took > limit {
+				t.Errorf("handle took %v, want under %v", took, limit)
 			}
 			if tc.wantCalls != nil && !slices.Equal(f.log.calls, tc.wantCalls) {
 				t.Errorf("calls = %q, want %q", f.log.calls, tc.wantCalls)

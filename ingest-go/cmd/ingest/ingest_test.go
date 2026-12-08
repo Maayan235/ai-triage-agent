@@ -23,6 +23,10 @@ var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 // testIngester builds an ingester the way run does, with a fixed clock and tiny time
 // limits. retry.Policy's fake clock is unexported, so the retries use real but short
 // waits.
+//
+// AttemptTimeout (1 s) must stay well above markTimeout (200 ms): the "mark hangs" case
+// tells the two apart by time. If they were close, a mark without markTimeout would
+// end at AttemptTimeout just as fast, and that case could no longer catch it.
 func testIngester(p producer, s eventStore, log *slog.Logger) *ingester {
 	in := newIngester(p, s, Config{DLQTopic: "dlq", JobsTopic: "triage-jobs"}, log)
 	in.now = func() time.Time { return testNow }
@@ -207,7 +211,7 @@ func TestHandleProducerFailure(t *testing.T) {
 	}
 }
 
-// The "invalid record" log line caps the error like the dlq.error header does: an
+// The "record rejected" log line caps the error like the dlq.error header does: an
 // attacker-sized field would otherwise become an equally big log line.
 func TestHandleCapsLoggedError(t *testing.T) {
 	var buf bytes.Buffer
@@ -222,8 +226,8 @@ func TestHandleCapsLoggedError(t *testing.T) {
 	}
 
 	out := buf.String()
-	if !strings.Contains(out, "invalid record") {
-		t.Fatalf("no invalid-record line was logged; got %q", out)
+	if !strings.Contains(out, "record rejected, sending to DLQ") {
+		t.Fatalf("no record-rejected line was logged; got %q", out)
 	}
 	if !strings.Contains(out, truncatedSuffix) {
 		t.Errorf("logged error was not truncated (no %q in the line)", truncatedSuffix)

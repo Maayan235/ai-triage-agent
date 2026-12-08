@@ -51,6 +51,10 @@ type fakeStore struct {
 
 	// markCtxErr is ctx.Err() as MarkEnqueued saw it on its last call.
 	markCtxErr error
+
+	// blockMark makes MarkEnqueued wait until its ctx is done and fail with ctx.Err(),
+	// like a query on a locked row. blockBackstop ends it if the ctx never ends.
+	blockMark bool
 }
 
 func newFakeStore(log *callLog) *fakeStore {
@@ -98,6 +102,13 @@ func (f *fakeStore) MarkEnqueued(ctx context.Context, id uuid.UUID) error {
 	if err := f.scripted("mark"); err != nil {
 		return fmt.Errorf("mark event %s enqueued: %w", id, err)
 	}
+	if f.blockMark {
+		select {
+		case <-ctx.Done():
+		case <-time.After(blockBackstop):
+			return errStillBlocked
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("mark event %s enqueued: %w", id, err)
 	}
@@ -108,11 +119,11 @@ func (f *fakeStore) MarkEnqueued(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
-// blockBackstop ends a blocked produce whose ctx never ends, so a send without a
-// timeout fails the test (errStillBlocked) instead of hanging it.
+// blockBackstop ends a blocked produce or mark whose ctx never ends, so a call without
+// a timeout fails the test (errStillBlocked) instead of hanging it.
 const blockBackstop = 2 * time.Second
 
-var errStillBlocked = errors.New("fake producer: still blocked after the backstop, so this send has no timeout")
+var errStillBlocked = errors.New("fake: still blocked after the backstop, so this call has no timeout")
 
 // fakeProducer records what handle produces. Every produce is logged as
 // "produce <topic>"; only a successful one is kept in records.

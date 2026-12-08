@@ -206,7 +206,9 @@ func (in *ingester) storeAndEnqueue(ctx context.Context, rec *kgo.Record, v even
 // sendToDLQ sends a record that will never be accepted as it is to the dead-letter
 // topic, and returns nil once Kafka has acked it.
 func (in *ingester) sendToDLQ(ctx context.Context, rec *kgo.Record, stage string, err error, now time.Time) error {
-	in.log.WarnContext(ctx, "invalid record, sending to DLQ",
+	// "rejected", not "invalid": with stage=store the record passed our validation and
+	// Postgres refused it. The stage field says which check failed.
+	in.log.WarnContext(ctx, "record rejected, sending to DLQ",
 		"partition", rec.Partition,
 		"offset", rec.Offset,
 		"stage", stage,
