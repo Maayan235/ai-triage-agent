@@ -153,6 +153,14 @@ func readTopic(t *testing.T, addrs []string, topic string, want int, timeout tim
 // every partition of topic.
 func waitForCommits(t *testing.T, adm *kadm.Client, group, topic string, timeout time.Duration) {
 	t.Helper()
+	waitForCommitsUnless(t, adm, group, topic, timeout, nil)
+}
+
+// waitForCommitsUnless is waitForCommits that also fails at once, with the error, if
+// something arrives on exited: the consumer stopped before committing, so waiting on
+// is pointless. A nil exited never fires.
+func waitForCommitsUnless(t *testing.T, adm *kadm.Client, group, topic string, timeout time.Duration, exited <-chan error) {
+	t.Helper()
 	ctx := t.Context()
 	ends, err := adm.ListEndOffsets(ctx, topic)
 	if err != nil {
@@ -183,6 +191,11 @@ func waitForCommits(t *testing.T, adm *kadm.Client, group, topic string, timeout
 		}
 		if missing == 0 {
 			return
+		}
+		select {
+		case err := <-exited:
+			t.Fatalf("the consumer stopped before committing the end of %s: %v", topic, err)
+		default:
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("offsets not committed to the end of %s within %v (fetch err: %v)", topic, timeout, err)
