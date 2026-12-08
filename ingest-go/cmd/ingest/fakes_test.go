@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"time"
 	"uuid"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -106,6 +108,12 @@ func (f *fakeStore) MarkEnqueued(ctx context.Context, id uuid.UUID) error {
 	return nil
 }
 
+// blockBackstop ends a blocked produce whose ctx never ends, so a send without a
+// timeout fails the test (errStillBlocked) instead of hanging it.
+const blockBackstop = 2 * time.Second
+
+var errStillBlocked = errors.New("fake producer: still blocked after the backstop, so this send has no timeout")
+
 // fakeProducer records what handle produces. Every produce is logged as
 // "produce <topic>"; only a successful one is kept in records.
 type fakeProducer struct {
@@ -114,7 +122,7 @@ type fakeProducer struct {
 
 	err         error                         // fails every produce
 	topicErr    map[string]error              // fails produces to one topic
-	block       map[string]bool               // blocks until ctx is done, then fails with ctx.Err()
+	block       map[string]bool               // blocks until ctx is done, then fails with ctx.Err() (see blockBackstop)
 	cancelAfter map[string]context.CancelFunc // called right after a successful produce (Ctrl-C after the ack)
 }
 
@@ -127,8 +135,12 @@ func (f *fakeProducer) ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.P
 			err = f.topicErr[r.Topic]
 		}
 		if err == nil && f.block[r.Topic] {
-			<-ctx.Done()
-			err = ctx.Err()
+			select {
+			case <-ctx.Done():
+				err = ctx.Err()
+			case <-time.After(blockBackstop):
+				err = errStillBlocked
+			}
 		}
 		if err == nil {
 			f.records = append(f.records, r)
