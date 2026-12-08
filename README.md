@@ -64,7 +64,7 @@ Security teams drown in alerts. Most are noise, and the few that matter need con
 - [x] Local environment (Docker via Colima)
 - [x] Kafka + PostgreSQL/pgvector with Docker Compose
 - [x] Sample event generator (synthetic security events)
-- [ ] Go ingest service: consume, validate, dedupe, store, send triage jobs (in progress: validation, the dead-letter queue and the event store package are done; next: wiring the store into the consumer and sending triage jobs)
+- [x] Go ingest service: consume, validate, dedupe, store, send triage jobs
 - [ ] CI pipeline: Go and Python tests on every pull request
 - [ ] Severity classifier service: FastAPI stub with keyword rules, configurable latency and failure rate
 - [ ] Classify worker: retries with backoff and jitter, timeouts, circuit breaker, `classify-dlq`, idempotent verdicts
