@@ -16,6 +16,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/retry"
 )
 
 // fakeProducer records what handle produces, and fails every produce when err is set.
@@ -37,11 +38,27 @@ func (f *fakeProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.Pro
 
 var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
-// testIngester builds an ingester the way run does, with a fixed clock and no store.
-func testIngester(p producer, log *slog.Logger) *ingester {
-	in := newIngester(p, nil, Config{DLQTopic: "dlq", JobsTopic: "triage-jobs"}, log)
+// testIngester builds an ingester the way run does, with a fixed clock and tiny time
+// limits. retry.Policy's fake clock is unexported, so the retries use real but short
+// waits.
+func testIngester(p producer, s eventStore, log *slog.Logger) *ingester {
+	in := newIngester(p, s, Config{DLQTopic: "dlq", JobsTopic: "triage-jobs"}, log)
 	in.now = func() time.Time { return testNow }
+	in.dbPolicy = retry.Policy{Initial: time.Millisecond, Max: 2 * time.Millisecond, Budget: 50 * time.Millisecond, AttemptTimeout: time.Second}
+	in.produceTimeout = 200 * time.Millisecond
+	in.markTimeout = 200 * time.Millisecond
 	return in
+}
+
+// topicRecords returns the records produced to topic.
+func (f *fakeProducer) topicRecords(topic string) []*kgo.Record {
+	var out []*kgo.Record
+	for _, r := range f.records {
+		if r.Topic == topic {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // discardLog is for tests that don't look at the log output.
@@ -171,7 +188,7 @@ func TestHandle(t *testing.T) {
 		headers   []kgo.RecordHeader
 		wantStage string // "" means valid: nothing goes to the DLQ
 	}{
-		{"valid record produces nothing", validEvent, []kgo.RecordHeader{schemaV1}, ""},
+		{"valid record goes nowhere near the DLQ", validEvent, []kgo.RecordHeader{schemaV1}, ""},
 		{"bad JSON", "not json", []kgo.RecordHeader{schemaV1}, stageDecode},
 		{"unknown field", strings.Replace(validEvent, `"user"`, `"extra":1,"user"`, 1), []kgo.RecordHeader{schemaV1}, stageDecode},
 		{"bad field", strings.Replace(validEvent, `"BR"`, `"il"`, 1), []kgo.RecordHeader{schemaV1}, stageValidate},
@@ -181,23 +198,24 @@ func TestHandle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeProducer{}
-			in := testIngester(fake, discardLog)
+			in := testIngester(fake, newFakeStore(), discardLog)
 			rec := newRecord(tc.value, tc.headers...)
 
 			if err := in.handle(t.Context(), rec); err != nil {
 				t.Fatalf("handle returned %v; a bad message must never be an error", err)
 			}
 
+			dlqs := fake.topicRecords("dlq")
 			if tc.wantStage == "" {
-				if len(fake.records) != 0 {
-					t.Errorf("produced %d DLQ records for a valid event, want 0", len(fake.records))
+				if len(dlqs) != 0 {
+					t.Errorf("produced %d DLQ records for a valid event, want 0", len(dlqs))
 				}
 				return
 			}
-			if len(fake.records) != 1 {
-				t.Fatalf("produced %d DLQ records, want 1", len(fake.records))
+			if len(fake.records) != 1 || len(dlqs) != 1 {
+				t.Fatalf("produced %d records, %d of them DLQ; want exactly 1 DLQ record", len(fake.records), len(dlqs))
 			}
-			dlq := fake.records[0]
+			dlq := dlqs[0]
 			if got := headerMap(dlq)["dlq.stage"]; got != tc.wantStage {
 				t.Errorf("dlq.stage = %q, want %q (dlq.error: %s)", got, tc.wantStage, headerMap(dlq)["dlq.error"])
 			}
@@ -210,7 +228,7 @@ func TestHandle(t *testing.T) {
 
 func TestHandleProducerFailure(t *testing.T) {
 	down := errors.New("broker down")
-	in := testIngester(&fakeProducer{err: down}, discardLog)
+	in := testIngester(&fakeProducer{err: down}, newFakeStore(), discardLog)
 
 	err := in.handle(t.Context(), newRecord("not json", schemaV1))
 	if !errors.Is(err, down) {
@@ -222,7 +240,7 @@ func TestHandleProducerFailure(t *testing.T) {
 // attacker-sized field would otherwise become an equally big log line.
 func TestHandleCapsLoggedError(t *testing.T) {
 	var buf bytes.Buffer
-	in := testIngester(&fakeProducer{}, slog.New(slog.NewTextHandler(&buf, nil)))
+	in := testIngester(&fakeProducer{}, newFakeStore(), slog.New(slog.NewTextHandler(&buf, nil)))
 	// Strict decoding rejects an unknown field and quotes its name in the error,
 	// so a 5,000-byte field name makes a 5,000-byte error.
 	longField := strings.Repeat("x", 5000)

@@ -27,6 +27,7 @@ const (
 	stageSchema   = "schema"
 	stageDecode   = "decode"
 	stageValidate = "validate"
+	stageStore    = "store" // Postgres rejected the data (classes 22, 23)
 
 	// DLQ headers added next to the original ones.
 	dlqHeaderPrefix       = "dlq."
@@ -57,7 +58,7 @@ const (
 	markTimeout = 5 * time.Second
 )
 
-// dbPolicy is the retry policy for the insert and the status read. The worst case of
+// dbPolicy is the retry policy for every database call. The worst case of
 // one call is Budget + AttemptTimeout: no attempt starts after Budget, and the last one
 // can still run for AttemptTimeout.
 var dbPolicy = retry.Policy{
@@ -88,8 +89,7 @@ var _ eventStore = (*store.Store)(nil)
 // ingester holds what handle depends on. Build it with newIngester, which fills in
 // every field; tests may override fields afterwards (for example tiny timeouts).
 type ingester struct {
-	producer producer
-	// store is not used yet: step 6c.6 stores each valid event and sends its triage job.
+	producer  producer
 	store     eventStore
 	dlqTopic  string
 	jobsTopic string
@@ -127,27 +127,85 @@ func (in *ingester) sendSync(ctx context.Context, rec *kgo.Record) error {
 	return in.producer.ProduceSync(ctx, rec).FirstErr()
 }
 
-// handle checks one record.
+// handle checks one record, then stores a valid event and sends its triage job.
 //
 // A bad message is never an error: it goes to the DLQ and handle returns nil, so its
 // offset is committed and one malformed message can't stop the service (a "poison
-// pill"). handle returns an error only when infrastructure fails, such as the DLQ
-// write itself; then the loop exits and a restart retries the same record.
+// pill"). handle returns an error only when infrastructure fails (Postgres, or a Kafka
+// send); then the loop exits without committing and a restart retries the same record.
 func (in *ingester) handle(ctx context.Context, rec *kgo.Record) error {
 	now := in.now()
 	v, stage, err := checkRecord(rec, now)
-	if err == nil {
-		// Step 6 stores the event and sends the triage job here.
-		in.log.InfoContext(ctx, "valid event",
-			"partition", rec.Partition,
-			"offset", rec.Offset,
-			"event_id", v.EventID,
-			"event_type", v.EventType,
-			"user", v.User,
-		)
+	if err != nil {
+		return in.sendToDLQ(ctx, rec, stage, err, now)
+	}
+	return in.storeAndEnqueue(ctx, rec, v, now)
+}
+
+// storeAndEnqueue runs insert → status → send the job → mark enqueued.
+//
+// The order gives at-least-once delivery. A crash before the send leaves the row
+// pending, and redelivery sends the job. The job is sent before the mark, so a crash
+// between the two gives a duplicate job on redelivery, never a lost one; consumers of
+// triage-jobs dedupe on event_id. Every step but the mark stops on Ctrl-C.
+func (in *ingester) storeAndEnqueue(ctx context.Context, rec *kgo.Record, v event.Validated, now time.Time) error {
+	var inserted bool
+	err := retry.Do(ctx, in.dbPolicy, store.IsTransient, func(ctx context.Context) error {
+		var err error
+		inserted, err = in.store.InsertEvent(ctx, v, store.Source{Partition: rec.Partition, Offset: rec.Offset})
+		return err
+	})
+	if store.IsDataError(err) {
+		// Postgres will never accept this data as it is: a bad message, so DLQ and move on.
+		return in.sendToDLQ(ctx, rec, stageStore, err, now)
+	}
+	if err != nil {
+		return fmt.Errorf("store event %s: %w", v.EventID, err)
+	}
+
+	// The status, not inserted, decides. A redelivered event (inserted=false) may still
+	// be pending, if the last run crashed before its job was sent.
+	var status store.TriageStatus
+	err = retry.Do(ctx, in.dbPolicy, store.IsTransient, func(ctx context.Context) error {
+		var err error
+		status, err = in.store.TriageStatus(ctx, v.EventID)
+		return err
+	})
+	if err != nil {
+		return err // ErrNotFound too: the row was just inserted, so that is a real problem
+	}
+	if status == store.StatusEnqueued {
+		in.log.InfoContext(ctx, "duplicate, already enqueued", "event_id", v.EventID)
 		return nil
 	}
 
+	if err := in.sendSync(ctx, jobRecord(v, in.jobsTopic)); err != nil {
+		return fmt.Errorf("produce to %s: %w", in.jobsTopic, err)
+	}
+
+	// The job is out. The mark gets its own context: Ctrl-C now would otherwise skip it
+	// and redelivery would send a second job. markTimeout still bounds it.
+	markCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), in.markTimeout)
+	defer cancel()
+	err = retry.Do(markCtx, in.dbPolicy, store.IsTransient, func(ctx context.Context) error {
+		return in.store.MarkEnqueued(ctx, v.EventID)
+	})
+	if err != nil {
+		return err // redelivery sends the accepted duplicate job, then marks again
+	}
+
+	in.log.InfoContext(ctx, "event stored, job sent",
+		"event_id", v.EventID,
+		"inserted", inserted, // false: a redelivery whose job wasn't sent yet
+		"partition", rec.Partition,
+		"offset", rec.Offset,
+	)
+	return nil
+}
+
+// sendToDLQ sends a record that will never be accepted as it is to the dead-letter
+// topic, and returns nil once Kafka has acked it.
+func (in *ingester) sendToDLQ(ctx context.Context, rec *kgo.Record, stage string, err error, now time.Time) error {
 	in.log.WarnContext(ctx, "invalid record, sending to DLQ",
 		"partition", rec.Partition,
 		"offset", rec.Offset,

@@ -22,7 +22,7 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	cluster, err := kfake.NewCluster(
 		kfake.NumBrokers(1),
 		kfake.SeedTopics(3, "raw-events"),
-		kfake.SeedTopics(1, "dlq"),
+		kfake.SeedTopics(1, "dlq", "triage-jobs"),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -60,8 +60,7 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// store is nil: handle doesn't use it until 6c.6; 6c.8 brings a fake.
-	in := newIngester(consumer, nil, cfg, discardLog)
+	in := newIngester(consumer, newFakeStore(), cfg, discardLog)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -169,7 +168,7 @@ func waitForCommits(t *testing.T, adm *kadm.Client, group, topic string, timeout
 // requests. PollFetches would return all 5 at once and commit them in 1 or 2.
 func TestOneRecordPerPoll(t *testing.T) {
 	const records = 5
-	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "raw-events"))
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "raw-events", "triage-jobs"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,8 +218,7 @@ func TestOneRecordPerPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// store is nil: handle doesn't use it until 6c.6; 6c.8 brings a fake.
-	in := newIngester(consumer, nil, cfg, discardLog)
+	in := newIngester(consumer, newFakeStore(), cfg, discardLog)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	loopErr := make(chan error, 1)

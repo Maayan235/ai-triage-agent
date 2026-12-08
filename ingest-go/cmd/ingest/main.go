@@ -2,8 +2,9 @@
 //
 // At startup it connects to Postgres and runs the migrations, then joins the consumer
 // group. Each record is checked (schema version, decode, validate). Bad records go to
-// the dead-letter topic with the reason attached; valid ones are logged for now (step 6
-// stores them and sends triage jobs). Offsets are committed by hand after each batch.
+// the dead-letter topic with the reason attached. A valid event is stored in Postgres
+// and gets a triage job on its own topic. Offsets are committed by hand after each
+// batch (one record).
 package main
 
 import (
