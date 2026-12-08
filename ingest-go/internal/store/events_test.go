@@ -278,6 +278,10 @@ func TestEventsIntegration(t *testing.T) {
 		if pgErr.Code != "23514" || pgErr.ConstraintName != "events_country_format" {
 			t.Errorf("code = %s, constraint = %q; want 23514 and events_country_format", pgErr.Code, pgErr.ConstraintName)
 		}
+		// The real error, as InsertEvent wraps it, goes to the DLQ and is never retried.
+		if !IsDataError(err) || IsTransient(err) {
+			t.Errorf("IsDataError, IsTransient = %v, %v; want true, false", IsDataError(err), IsTransient(err))
+		}
 		if n := countEvents(t, pool); n != 0 {
 			t.Errorf("events has %d rows after a failed insert, want 0", n)
 		}
