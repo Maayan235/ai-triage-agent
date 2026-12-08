@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kfake"
 	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 // TestLoopWithFakeKafka runs the real Kafka client and loop against an in-process fake
@@ -159,5 +161,73 @@ func waitForCommits(t *testing.T, adm *kadm.Client, group, topic string, timeout
 			t.Fatalf("offsets not committed to the end of %s within %v (fetch err: %v)", topic, timeout, err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestOneRecordPerPoll makes the poll size observable: each poll is one batch and gets
+// its own commit, so 5 records buffered together cause at least 5 OffsetCommit
+// requests. PollFetches would return all 5 at once and commit them in 1 or 2.
+func TestOneRecordPerPoll(t *testing.T) {
+	const records = 5
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "raw-events"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cluster.Close()
+	addrs := cluster.ListenAddrs()
+
+	// Count our group's commits. Returning false leaves the request to the cluster's
+	// normal handling and keeps this function installed.
+	var commits atomic.Int64
+	cluster.Control(func(req kmsg.Request) (kmsg.Response, error, bool) {
+		if c, ok := req.(*kmsg.OffsetCommitRequest); ok && c.Group == "ingest" {
+			commits.Add(1)
+		}
+		return nil, nil, false
+	})
+
+	client, err := kgo.NewClient(kgo.SeedBrokers(addrs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ts := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	var input []*kgo.Record
+	for i := range records {
+		value := fmt.Sprintf(`{"event_id":"00000000-0000-4000-8000-00000000000%d","timestamp":%q,"event_type":"login_success",`+
+			`"user":"ana","src_ip":"198.51.100.32","dst_ip":null,"country":"BR","details":{}}`, i, ts)
+		input = append(input, &kgo.Record{Topic: "raw-events", Key: []byte("ana"), Value: []byte(value), Headers: []kgo.RecordHeader{schemaV1}})
+	}
+	// Produced before the loop starts, so all 5 are buffered together on its first fetch.
+	if err := client.ProduceSync(t.Context(), input...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := loadConfig(env(withDB(map[string]string{"KAFKA_BROKERS": strings.Join(addrs, ",")})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := newKafkaClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// store is nil: handle doesn't use it until 6c.6.
+	in := &ingester{producer: consumer, dlqTopic: cfg.DLQTopic, now: time.Now, log: discardLog}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	loopErr := make(chan error, 1)
+	go func() {
+		err := in.loop(ctx, consumer)
+		consumer.Close()
+		loopErr <- err
+	}()
+
+	waitForCommits(t, kadm.NewClient(client), "ingest", "raw-events", 15*time.Second)
+	cancel()
+	if err := <-loopErr; err != nil {
+		t.Errorf("loop returned %v, want nil", err)
+	}
+	if n := commits.Load(); n < records {
+		t.Errorf("got %d commits for %d records, want at least %d (one record per poll)", n, records, records)
 	}
 }

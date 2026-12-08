@@ -23,8 +23,23 @@ import (
 	"github.com/Maayan235/ai-triage-agent/ingest-go/migrations"
 )
 
-// commitTimeout bounds the last commit after shutdown has started.
-const commitTimeout = 10 * time.Second
+const (
+	// commitTimeout bounds the last commit after shutdown has started.
+	commitTimeout = 10 * time.Second
+
+	// maxPollRecords is how many records one poll returns. With BlockRebalanceOnPoll,
+	// rebalances wait from the poll until AllowRebalance after the commit, so a whole
+	// batch must finish within rebalanceTimeout. One record per poll makes a batch's
+	// worst case one record's worst case. The cost is one offset commit per record,
+	// fine at this project's volume.
+	maxPollRecords = 1
+
+	// rebalanceTimeout is how long the group waits for this member during a rebalance.
+	// It is set explicitly so the time budget can be checked against it instead of a
+	// library default. 120 s, not franz-go's default 60 s: a produce that is already in
+	// flight can't be cut short and adds about 30 s to the worst case.
+	rebalanceTimeout = 120 * time.Second
+)
 
 // pingTimeout bounds the first connection to Postgres, so a wrong URL or a database
 // that is down fails startup within seconds instead of hanging. It is a variable only
@@ -101,6 +116,7 @@ func newKafkaClient(cfg Config) (*kgo.Client, error) {
 		kgo.BlockRebalanceOnPoll(),
 		// A brand-new group starts at the oldest message.
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
+		kgo.RebalanceTimeout(rebalanceTimeout),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka client: %w", err)
@@ -112,7 +128,9 @@ func newKafkaClient(cfg Config) (*kgo.Client, error) {
 // can't be handled. It doesn't close client: whoever created it does.
 func (in *ingester) loop(ctx context.Context, client *kgo.Client) error {
 	for {
-		fetches := client.PollFetches(ctx)
+		// One record per poll, not PollFetches (everything buffered, up to 50 MiB): see
+		// maxPollRecords.
+		fetches := client.PollRecords(ctx, maxPollRecords)
 		// Check ctx first: on shutdown the fetches carry context.Canceled, which isn't an error.
 		if ctx.Err() != nil || fetches.IsClientClosed() {
 			// This poll blocked rebalances too (BlockRebalanceOnPoll). Without
