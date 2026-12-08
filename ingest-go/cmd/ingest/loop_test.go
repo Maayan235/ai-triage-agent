@@ -12,10 +12,11 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// TestRunWithFakeKafka runs the real loop against an in-process fake cluster:
-// valid records are committed, the bad one lands in the DLQ, and run stops quickly
-// on cancel (the regression test for the AllowRebalance hang from step 4).
-func TestRunWithFakeKafka(t *testing.T) {
+// TestLoopWithFakeKafka runs the real Kafka client and loop against an in-process fake
+// cluster: valid records are committed, the bad one lands in the DLQ, and the loop and
+// Close stop quickly on cancel (the regression test for the AllowRebalance hang from
+// step 4). It calls newKafkaClient and loop instead of run, so it needs no database.
+func TestLoopWithFakeKafka(t *testing.T) {
 	cluster, err := kfake.NewCluster(
 		kfake.NumBrokers(1),
 		kfake.SeedTopics(3, "raw-events"),
@@ -34,7 +35,7 @@ func TestRunWithFakeKafka(t *testing.T) {
 	defer client.Close()
 	ctx := t.Context()
 
-	// run validates against time.Now, so the events are a minute old.
+	// handle validates against time.Now, so the events are a minute old.
 	ts := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	valid := func(id, user string) string {
 		return fmt.Sprintf(`{"event_id":%q,"timestamp":%q,"event_type":"login_success","user":%q,`+
@@ -49,11 +50,26 @@ func TestRunWithFakeKafka(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	cfg, err := loadConfig(env(withDB(map[string]string{"KAFKA_BROKERS": strings.Join(addrs, ",")})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := newKafkaClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// store is nil: handle doesn't use it until 6c, which brings a fake.
+	in := &ingester{producer: consumer, dlqTopic: cfg.DLQTopic, now: time.Now, log: discardLog}
+
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	runErr := make(chan error, 1)
 	go func() {
-		runErr <- run(runCtx, env(map[string]string{"KAFKA_BROKERS": strings.Join(addrs, ",")}))
+		err := in.loop(runCtx, consumer)
+		// Close is inside the timed part on purpose: the step-4 hang was in Close, which
+		// waited forever to leave the group when AllowRebalance was missing.
+		consumer.Close()
+		runErr <- err
 	}()
 
 	// 1. The bad record reaches the DLQ.
@@ -71,10 +87,10 @@ func TestRunWithFakeKafka(t *testing.T) {
 	select {
 	case err := <-runErr:
 		if err != nil {
-			t.Errorf("run returned %v after cancel, want nil", err)
+			t.Errorf("loop returned %v after cancel, want nil", err)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("run did not return within 5s of cancel (shutdown hang)")
+		t.Fatal("loop and Close did not finish within 5s of cancel (shutdown hang)")
 	}
 }
 

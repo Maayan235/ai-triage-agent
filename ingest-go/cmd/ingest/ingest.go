@@ -9,10 +9,12 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/store"
 )
 
 const (
@@ -44,9 +46,24 @@ type producer interface {
 	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
 }
 
+// eventStore is the part of *store.Store that handle needs. Like producer, it is
+// declared here, where it is used, so tests can pass a fake instead of Postgres.
+type eventStore interface {
+	InsertEvent(ctx context.Context, v event.Validated, src store.Source) (inserted bool, err error)
+	TriageStatus(ctx context.Context, id uuid.UUID) (store.TriageStatus, error)
+	MarkEnqueued(ctx context.Context, id uuid.UUID) error
+}
+
+// *store.Store must satisfy eventStore. Go checks that automatically wherever a
+// *store.Store is used as an eventStore; this line makes it fail to compile here, next
+// to the interface, as soon as the two drift apart.
+var _ eventStore = (*store.Store)(nil)
+
 // ingester holds what handle depends on.
 type ingester struct {
 	producer producer
+	// store is not used yet: step 6c stores each valid event and sends its triage job.
+	store    eventStore
 	dlqTopic string
 	now      func() time.Time
 	// log is injected instead of using the global slog, so a test can pass a logger

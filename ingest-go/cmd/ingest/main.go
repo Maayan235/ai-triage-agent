@@ -1,12 +1,14 @@
 // Command ingest consumes security events from Kafka.
 //
-// Each record is checked (schema version, decode, validate). Bad records go to the
-// dead-letter topic with the reason attached; valid ones are logged for now (step 6
+// At startup it connects to Postgres and runs the migrations, then joins the consumer
+// group. Each record is checked (schema version, decode, validate). Bad records go to
+// the dead-letter topic with the reason attached; valid ones are logged for now (step 6
 // stores them and sends triage jobs). Offsets are committed by hand after each batch.
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -14,11 +16,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/store"
+	"github.com/Maayan235/ai-triage-agent/ingest-go/migrations"
 )
 
 // commitTimeout bounds the last commit after shutdown has started.
 const commitTimeout = 10 * time.Second
+
+// pingTimeout bounds the first connection to Postgres, so a wrong URL or a database
+// that is down fails startup within seconds instead of hanging. It is a variable only
+// so a test can shorten it; nothing else changes it.
+var pingTimeout = 10 * time.Second
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -30,12 +41,55 @@ func main() {
 	}
 }
 
+// run is the setup: config, then the database, then Kafka, then the loop.
 func run(ctx context.Context, getenv func(string) string) error {
 	cfg, err := loadConfig(getenv)
 	if err != nil {
 		return err
 	}
 
+	// The database comes before Kafka. If Postgres is down, ingest fails here, before it
+	// joins the consumer group. Joining and then exiting would make every other member
+	// of the group rebalance twice (once for the join, once for the leave) for nothing.
+	pool, err := connectDB(ctx, string(cfg.DatabaseURL))
+	if err != nil {
+		// Ctrl-C while connecting or migrating is a normal stop, not a failure, so
+		// ingest exits with code 0. This checks the parent ctx: a Ping that timed out
+		// on its own (pingTimeout) leaves ctx alone and is still an error.
+		if ctx.Err() != nil {
+			slog.Info("ingest stopped during startup", "err", err)
+			return nil
+		}
+		return err
+	}
+	// Deferred calls run in reverse order, so this one, deferred first, runs last: the
+	// Kafka client closes before the pool, and the database is there until the very end.
+	defer pool.Close()
+
+	client, err := newKafkaClient(cfg)
+	if err != nil {
+		return err
+	}
+	// Close leaves the group cleanly, so other members get its partitions right away.
+	defer client.Close()
+
+	// The same client consumes and produces (DLQ). Its producer defaults fit:
+	// idempotent, acks=all.
+	in := &ingester{
+		producer: client,
+		store:    store.New(pool),
+		dlqTopic: cfg.DLQTopic,
+		now:      time.Now,
+		log:      slog.Default(),
+	}
+
+	slog.Info("ingest started", "config", cfg) // Config.LogValue hides the database URL
+	return in.loop(ctx, client)
+}
+
+// newKafkaClient creates the consumer-group client. Creating it doesn't fail on an
+// unreachable broker: the client connects in the background.
+func newKafkaClient(cfg Config) (*kgo.Client, error) {
 	client, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
 		// Group membership: partitions are shared between instances, offsets are stored per group.
@@ -49,17 +103,14 @@ func run(ctx context.Context, getenv func(string) string) error {
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	if err != nil {
-		return fmt.Errorf("create kafka client: %w", err)
+		return nil, fmt.Errorf("create kafka client: %w", err)
 	}
-	// Close leaves the group cleanly, so other members get its partitions right away.
-	defer client.Close()
+	return client, nil
+}
 
-	// The same client consumes and produces (DLQ). Its producer defaults fit:
-	// idempotent, acks=all.
-	in := &ingester{producer: client, dlqTopic: cfg.DLQTopic, now: time.Now, log: slog.Default()}
-
-	slog.Info("ingest started", "brokers", cfg.Brokers, "topic", cfg.Topic, "group", cfg.Group, "dlq_topic", cfg.DLQTopic)
-
+// loop polls, handles each batch and commits it, until ctx is canceled or a record
+// can't be handled. It doesn't close client: whoever created it does.
+func (in *ingester) loop(ctx context.Context, client *kgo.Client) error {
 	for {
 		fetches := client.PollFetches(ctx)
 		// Check ctx first: on shutdown the fetches carry context.Canceled, which isn't an error.
@@ -127,4 +178,33 @@ func commit(ctx context.Context, client *kgo.Client, done []*kgo.Record) error {
 		return fmt.Errorf("commit offsets: %w", err)
 	}
 	return nil
+}
+
+// connectDB opens a pool, checks that the database answers, and runs the migrations.
+// On any error the pool is closed before returning, since the caller never gets it.
+func connectDB(ctx context.Context, url string) (*pgxpool.Pool, error) {
+	// New only parses the URL; it doesn't connect yet.
+	pool, err := pgxpool.New(ctx, url)
+	if err != nil {
+		// pgx masks the password in a parse error only on a best-effort basis, and a
+		// malformed URL is exactly when that can fail. A fixed message is the only way
+		// to be sure the password never reaches the log.
+		return nil, errors.New("DATABASE_URL is not a valid connection string")
+	}
+
+	// Ping makes the first real connection, so a wrong host, port or password fails here.
+	pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
+	defer cancel()
+	if err := pool.Ping(pingCtx); err != nil {
+		pool.Close()
+		// pgx's connect error names the user and database, never the password.
+		return nil, fmt.Errorf("connect to database: %w", err)
+	}
+
+	// The agreed startup migration; see the note on store.Migrate about several replicas.
+	if err := store.Migrate(ctx, pool, migrations.FS); err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("migrate database: %w", err)
+	}
+	return pool, nil
 }

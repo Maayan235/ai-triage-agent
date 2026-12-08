@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"net/netip"
-	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -13,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/testdb"
 	"github.com/Maayan235/ai-triage-agent/ingest-go/migrations"
 )
 
@@ -99,15 +99,10 @@ func countEvents(t *testing.T, pool *pgxpool.Pool) int {
 var anySource = Source{Partition: 0, Offset: 0}
 
 func TestEventsIntegration(t *testing.T) {
-	url := os.Getenv(testDatabaseURLEnv)
-	if url == "" {
-		t.Skip("set " + testDatabaseURLEnv + " to run Postgres integration tests")
-	}
-
 	// newStore returns a Store on a fresh schema that already has the events table.
 	newStore := func(t *testing.T) (*Store, *pgxpool.Pool) {
 		t.Helper()
-		pool := newTestPool(t, url)
+		pool := testdb.Pool(t)
 		if err := Migrate(t.Context(), pool, migrations.FS); err != nil {
 			t.Fatal(err)
 		}
