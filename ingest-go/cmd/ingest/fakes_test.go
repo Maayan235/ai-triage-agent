@@ -49,6 +49,9 @@ type fakeStore struct {
 	fail  func(method string, n int) error
 	calls map[string]int
 
+	// insertIDs is the event_id of every InsertEvent call, in order, failed ones included.
+	insertIDs []uuid.UUID
+
 	// markCtxErr is ctx.Err() as MarkEnqueued saw it on its last call.
 	markCtxErr error
 
@@ -74,6 +77,7 @@ func (f *fakeStore) scripted(method string) error {
 
 // InsertEvent behaves like ON CONFLICT DO NOTHING: an existing row is left alone.
 func (f *fakeStore) InsertEvent(_ context.Context, v event.Validated, _ store.Source) (bool, error) {
+	f.insertIDs = append(f.insertIDs, v.EventID)
 	if err := f.scripted("insert"); err != nil {
 		return false, fmt.Errorf("insert event %s: %w", v.EventID, err)
 	}

@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -282,4 +284,182 @@ func TestOneRecordPerPoll(t *testing.T) {
 	if got, want := joinRebalanceMillis.Load(), rebalanceTimeout.Milliseconds(); got != want {
 		t.Errorf("JoinGroup rebalance timeout = %d ms, want %d ms (rebalanceTimeout)", got, want)
 	}
+}
+
+// TestLoopCommitsOnlyHandledRecords checks the loop's contract for at-least-once: an
+// offset is committed only after its record was handled, so a record that failed, or
+// was cut off by Ctrl-C, is read again on the next start. The end-to-end test can't
+// see this, because every record there succeeds.
+func TestLoopCommitsOnlyHandledRecords(t *testing.T) {
+	t.Run("a failure in the middle, then a restart", func(t *testing.T) {
+		addrs, adm, ids := startCommitCluster(t)
+		cfg := clusterConfig(t, addrs)
+		st := newFakeStore(nil)
+		// Only the second insert (index 1, r1) fails, with a permanent error. One record
+		// per poll keeps the calls in record order.
+		st.fail = func(method string, n int) error {
+			if method == "insert" && n == 1 {
+				return errPermanent
+			}
+			return nil
+		}
+
+		// Phase 1: the loop stops at r1 by itself.
+		err := waitForLoop(t, startLoop(t, t.Context(), cfg, st), 15*time.Second)
+		if !errors.Is(err, errPermanent) || !strings.Contains(err.Error(), "raw-events/0@1") {
+			t.Fatalf("loop = %v, want an error wrapping %v that names raw-events/0@1", err, errPermanent)
+		}
+		if at := committedOffset(t, adm); at != 1 {
+			t.Errorf("committed offset = %d, want 1: only r0 was handled", at)
+		}
+		if n := endOffset(t, adm, "triage-jobs"); n != 1 {
+			t.Errorf("triage-jobs has %d records, want 1 (r0)", n)
+		}
+		if want := ids[:2]; !slices.Equal(st.insertIDs, want) {
+			t.Fatalf("inserts = %v, want %v: r2 must never be reached", st.insertIDs, want)
+		}
+
+		// Phase 2: the same group and store, the failure gone. The restart resumes at the
+		// failed record: r1, then r2. r0's row is enqueued, so re-reading r0 would not
+		// send a second job; only the insert list shows where the restart began.
+		st.fail = nil
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		exited := startLoop(t, ctx, cfg, st)
+		waitForCommitsUnless(t, adm, "ingest", "raw-events", 15*time.Second, exited)
+		cancel()
+		if err := waitForLoop(t, exited, 5*time.Second); err != nil {
+			t.Errorf("loop = %v after cancel, want nil", err)
+		}
+		if want := []uuid.UUID{ids[0], ids[1], ids[1], ids[2]}; !slices.Equal(st.insertIDs, want) {
+			t.Errorf("inserts = %v, want %v: the restart must insert exactly r1, then r2", st.insertIDs, want)
+		}
+		if n := endOffset(t, adm, "triage-jobs"); n != 3 {
+			t.Errorf("triage-jobs has %d records, want 3", n)
+		}
+		for _, id := range ids {
+			if s := st.status[id]; s != store.StatusEnqueued {
+				t.Errorf("event %s: status %q, want enqueued", id, s)
+			}
+		}
+	})
+
+	t.Run("Ctrl-C during a record", func(t *testing.T) {
+		addrs, adm, ids := startCommitCluster(t)
+		cfg := clusterConfig(t, addrs)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		st := newFakeStore(nil)
+		// Ctrl-C arrives during r1's insert, which then fails as a transient error would.
+		st.fail = func(method string, n int) error {
+			if method == "insert" && n == 1 {
+				cancel()
+				return errTransient
+			}
+			return nil
+		}
+
+		if err := waitForLoop(t, startLoop(t, ctx, cfg, st), 15*time.Second); err != nil {
+			t.Fatalf("loop = %v, want nil: Ctrl-C is a normal shutdown", err)
+		}
+		if at := committedOffset(t, adm); at != 1 {
+			t.Errorf("committed offset = %d, want 1: r1 was cut off, so it must be read again", at)
+		}
+		if want := ids[:2]; !slices.Equal(st.insertIDs, want) {
+			t.Errorf("inserts = %v, want %v", st.insertIDs, want)
+		}
+	})
+}
+
+// startCommitCluster starts a kfake cluster with one raw-events partition and produces
+// three valid records, r0, r1 and r2, before any loop runs. It returns their event_ids.
+func startCommitCluster(t *testing.T) ([]string, *kadm.Client, []uuid.UUID) {
+	t.Helper()
+	cluster, err := kfake.NewCluster(kfake.NumBrokers(1), kfake.SeedTopics(1, "raw-events", "dlq", "triage-jobs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cluster.Close)
+	addrs := cluster.ListenAddrs()
+	client, err := kgo.NewClient(kgo.SeedBrokers(addrs...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+
+	ids := []uuid.UUID{
+		uuid.MustParse("30000000-0000-4000-8000-000000000000"),
+		uuid.MustParse("30000000-0000-4000-8000-000000000001"),
+		uuid.MustParse("30000000-0000-4000-8000-000000000002"),
+	}
+	ts := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	var input []*kgo.Record
+	for _, id := range ids {
+		value := fmt.Sprintf(`{"event_id":%q,"timestamp":%q,"event_type":"login_success","user":"ana",`+
+			`"src_ip":"198.51.100.32","dst_ip":null,"country":"BR","details":{}}`, id, ts)
+		input = append(input, &kgo.Record{Topic: "raw-events", Key: []byte("ana"), Value: []byte(value), Headers: []kgo.RecordHeader{schemaV1}})
+	}
+	if err := client.ProduceSync(t.Context(), input...).FirstErr(); err != nil {
+		t.Fatal(err)
+	}
+	return addrs, kadm.NewClient(client), ids
+}
+
+// clusterConfig is the default Config pointed at the fake cluster.
+func clusterConfig(t *testing.T, addrs []string) Config {
+	t.Helper()
+	cfg, err := loadConfig(env(withDB(map[string]string{"KAFKA_BROKERS": strings.Join(addrs, ",")})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+// startLoop runs loop with a new client in the group, and closes the client once loop
+// returns, before sending loop's error. A received error therefore means the client
+// has left the group and committed all it will.
+func startLoop(t *testing.T, ctx context.Context, cfg Config, st *fakeStore) <-chan error {
+	t.Helper()
+	consumer, err := newKafkaClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := newIngester(consumer, st, cfg, discardLog)
+	exited := make(chan error, 1)
+	go func() {
+		err := in.loop(ctx, consumer)
+		consumer.Close()
+		exited <- err
+	}()
+	return exited
+}
+
+// waitForLoop returns loop's error, or fails the test if it doesn't come within timeout.
+func waitForLoop(t *testing.T, exited <-chan error, timeout time.Duration) error {
+	t.Helper()
+	select {
+	case err := <-exited:
+		return err
+	case <-time.After(timeout):
+		t.Fatalf("loop did not return within %v", timeout)
+		return nil
+	}
+}
+
+// committedOffset returns the ingest group's committed offset for raw-events/0, or -1
+// if there is none.
+func committedOffset(t *testing.T, adm *kadm.Client) int64 {
+	t.Helper()
+	offsets, err := adm.FetchOffsets(t.Context(), "ingest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, ok := offsets.Lookup("raw-events", 0)
+	if !ok {
+		return -1
+	}
+	if o.Err != nil {
+		t.Fatal(o.Err)
+	}
+	return o.At
 }
