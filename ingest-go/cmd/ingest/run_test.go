@@ -130,14 +130,36 @@ func TestRunCanceledDuringStartup(t *testing.T) {
 
 // A Ping that times out on its own is a real failure, even though it is also a
 // context error: only a canceled parent ctx means "stopping".
+//
+// This test changes the package variable pingTimeout, so it must never call
+// t.Parallel(): another test running at the same time would see the short value.
 func TestRunPingTimeoutIsAnError(t *testing.T) {
 	old := pingTimeout
 	pingTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { pingTimeout = old })
+	// A fake cluster, not the default 127.0.0.1:9092: if the order of setup ever broke,
+	// run would otherwise reach a developer's real Kafka and join the real ingest group.
+	addrs, requests := countRequests(t)
 
-	err := run(t.Context(), env(map[string]string{
-		"DATABASE_URL": "postgres://u:pw@" + fakeDBServer(t, time.Hour) + "/events?sslmode=disable",
+	// Backstop: if pingTimeout were ignored, Ping would wait for the fake server (an
+	// hour). After 5 s this cancels the parent ctx, so run returns nil (the Ctrl-C path)
+	// and the checks below fail quickly instead of the whole test run hanging.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	err := run(ctx, env(map[string]string{
+		"KAFKA_BROKERS": addrs,
+		"DATABASE_URL":  "postgres://u:pw@" + fakeDBServer(t, time.Hour) + "/events?sslmode=disable",
 	}))
+
+	// The time bound shows that pingTimeout, not something else, ended the wait.
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("run took %v, want about pingTimeout (300ms)", took)
+	}
+	if n := requests.Load(); n != 0 {
+		t.Errorf("Kafka got %d requests, want 0", n)
+	}
 
 	if err == nil || !strings.Contains(err.Error(), "connect to database") {
 		t.Errorf("run = %v, want a connect error", err)

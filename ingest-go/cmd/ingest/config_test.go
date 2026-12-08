@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -135,6 +137,14 @@ func TestConfigNeverPrintsDatabaseURL(t *testing.T) {
 		"slog text, pointer":    slogText(&cfg),
 		"slog JSON, value":      slogJSON(cfg),
 		"slog text, field only": slogText(cfg.DatabaseURL),
+		// go vet rejects %d and %x on a string type; any(...) hides the type from vet,
+		// which is exactly the case Format must cover.
+		"%d of the field": fmt.Sprintf("%d", any(cfg.DatabaseURL)),
+		"%x of the field": fmt.Sprintf("%x", any(cfg.DatabaseURL)),
+		"json v1":         mustJSON(t, func() ([]byte, error) { return json.Marshal(cfg) }),
+		"json v2":         mustJSON(t, func() ([]byte, error) { return jsonv2.Marshal(cfg) }),
+		"String()":        cfg.DatabaseURL.String(),
+		"GoString()":      cfg.DatabaseURL.GoString(),
 	}
 	for name, out := range outputs {
 		t.Run(name, func(t *testing.T) {
@@ -150,4 +160,14 @@ func TestConfigNeverPrintsDatabaseURL(t *testing.T) {
 	if out := slogText(cfg); !strings.Contains(out, "config.jobs_topic=triage-jobs") || !strings.Contains(out, "config.database_url="+redacted) {
 		t.Errorf("slog line = %s, want config.jobs_topic and a redacted config.database_url", out)
 	}
+}
+
+// mustJSON returns the output of marshal as a string, failing the test on an error.
+func mustJSON(t *testing.T, marshal func() ([]byte, error)) string {
+	t.Helper()
+	b, err := marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }

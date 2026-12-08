@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"strings"
 )
@@ -26,7 +27,7 @@ type Config struct {
 	JobsTopic string   // KAFKA_JOBS_TOPIC
 
 	// DatabaseURL is DATABASE_URL. It contains the password, so it has no default and
-	// is a secret: fmt and slog print it as [REDACTED]. Convert it with string(...) only
+	// is a secret: fmt, slog and encoding/json print it as [REDACTED]. Convert it with string(...) only
 	// where the real value is needed (connectDB).
 	DatabaseURL secret
 }
@@ -34,14 +35,21 @@ type Config struct {
 // redacted is what a secret prints as.
 const redacted = "[REDACTED]"
 
-// secret is a string that never prints its value. fmt calls String for %v, %+v and %s,
-// and GoString for %#v, also on struct fields, so printing a whole Config is safe too.
-// slog calls LogValue. Only an explicit string(s) conversion gets the real value.
+// secret is a string that never prints its value. Only an explicit string(s)
+// conversion gets the real value. Each method covers one way of printing:
+//   - Format: fmt calls it for every verb (%v, %+v, %#v, %s, %q, %d, %x, ...), also
+//     on struct fields, so printing a whole Config is safe too.
+//   - MarshalText: encoding/json, v1 and v2, uses it instead of the raw string.
+//   - LogValue: slog calls it, whatever the handler.
+//   - String and GoString: for code that calls them directly or only checks for
+//     fmt.Stringer, such as some loggers.
 type secret string
 
-func (secret) String() string       { return redacted }
-func (secret) GoString() string     { return redacted }
-func (secret) LogValue() slog.Value { return slog.StringValue(redacted) }
+func (secret) Format(f fmt.State, _ rune)   { io.WriteString(f, redacted) }
+func (secret) MarshalText() ([]byte, error) { return []byte(redacted), nil }
+func (secret) LogValue() slog.Value         { return slog.StringValue(redacted) }
+func (secret) String() string               { return redacted }
+func (secret) GoString() string             { return redacted }
 
 // loadConfig builds a Config from getenv. main passes os.Getenv; tests pass a map lookup,
 // so they never touch the real environment.
