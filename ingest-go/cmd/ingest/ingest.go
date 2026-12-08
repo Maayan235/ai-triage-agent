@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -153,6 +154,25 @@ func dlqRecord(rec *kgo.Record, topic, stage string, err error, now time.Time) *
 		Key:     rec.Key,
 		Value:   rec.Value,
 		Headers: headers,
+	}
+}
+
+// jobRecord builds the triage job for v. The job is thin on purpose: only the event_id,
+// and consumers read the full row from Postgres. The key is the user, so all jobs for
+// one user land on one partition, in order.
+func jobRecord(v event.Validated, topic string) *kgo.Record {
+	value, err := json.Marshal(struct {
+		EventID uuid.UUID `json:"event_id"`
+	}{v.EventID})
+	if err != nil {
+		// A struct with one UUID field always marshals; this would be a bug in Go itself.
+		panic(fmt.Sprintf("marshal triage job: %v", err))
+	}
+	return &kgo.Record{
+		Topic:   topic,
+		Key:     []byte(v.User),
+		Value:   value,
+		Headers: []kgo.RecordHeader{{Key: schemaVersionHeader, Value: []byte(supportedSchemaVersion)}},
 	}
 }
 

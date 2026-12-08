@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"log/slog"
@@ -10,8 +11,11 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/twmb/franz-go/pkg/kgo"
+
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
 )
 
 // fakeProducer records what handle produces, and fails every produce when err is set.
@@ -237,4 +241,44 @@ func TestHandleCapsLoggedError(t *testing.T) {
 	if limit := maxDLQErrorBytes + 300; len(out) > limit {
 		t.Errorf("log line is %d bytes, want at most %d", len(out), limit)
 	}
+}
+
+func TestJobRecord(t *testing.T) {
+	v, err := event.Validate(mustDecode(t, validEvent), testNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := jobRecord(v, "triage-jobs")
+
+	if want := `{"event_id":"ad3c2d6d-1a3d-4fa7-bc89-60a923b8c1e9"}`; string(got.Value) != want {
+		t.Errorf("value = %s, want %s", got.Value, want)
+	}
+	if got.Topic != "triage-jobs" || string(got.Key) != "gabriel" {
+		t.Errorf("topic, key = %q, %q; want triage-jobs, gabriel", got.Topic, got.Key)
+	}
+	if len(got.Headers) != 1 || got.Headers[0].Key != "schema_version" || string(got.Headers[0].Value) != "1" {
+		t.Errorf("headers = %+v, want only schema_version: 1", got.Headers)
+	}
+
+	// The consumer on the other side can decode the job strictly and gets the same ID.
+	var job struct {
+		EventID uuid.UUID `json:"event_id"`
+	}
+	if err := jsonv2.Unmarshal(got.Value, &job, jsonv2.RejectUnknownMembers(true)); err != nil {
+		t.Fatalf("strict decode: %v", err)
+	}
+	if job.EventID != v.EventID {
+		t.Errorf("decoded event_id = %v, want %v", job.EventID, v.EventID)
+	}
+}
+
+// mustDecode decodes a raw event, failing the test on an error.
+func mustDecode(t *testing.T, raw string) event.Event {
+	t.Helper()
+	e, err := event.Decode([]byte(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e
 }
