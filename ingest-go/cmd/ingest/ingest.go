@@ -15,6 +15,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/event"
+	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/retry"
 	"github.com/Maayan235/ai-triage-agent/ingest-go/internal/store"
 )
 
@@ -42,6 +43,30 @@ const (
 	truncatedSuffix  = "…(truncated)"
 )
 
+// Time limits for one record. Together they bound a batch, which must finish within
+// rebalanceTimeout: TestTimeBudgetFitsRebalanceTimeout checks the sum.
+const (
+	// produceTimeout caps every send (triage job and DLQ). franz-go retries a produce
+	// without limit by default, so without it one send could wait forever while
+	// rebalances are blocked. It is a hard cap only because newKafkaClient sets
+	// AllowIdempotentProduceCancellation; see there.
+	produceTimeout = 5 * time.Second
+
+	// markTimeout caps the mark, which runs on its own context (WithoutCancel) so that
+	// Ctrl-C right after the job's ack doesn't skip it.
+	markTimeout = 5 * time.Second
+)
+
+// dbPolicy is the retry policy for the insert and the status read. The worst case of
+// one call is Budget + AttemptTimeout: no attempt starts after Budget, and the last one
+// can still run for AttemptTimeout.
+var dbPolicy = retry.Policy{
+	Initial:        200 * time.Millisecond,
+	Max:            2 * time.Second,
+	Budget:         10 * time.Second,
+	AttemptTimeout: 3 * time.Second,
+}
+
 // producer is the part of *kgo.Client that handle needs. Tests pass a fake.
 type producer interface {
 	ProduceSync(ctx context.Context, rs ...*kgo.Record) kgo.ProduceResults
@@ -60,16 +85,46 @@ type eventStore interface {
 // to the interface, as soon as the two drift apart.
 var _ eventStore = (*store.Store)(nil)
 
-// ingester holds what handle depends on.
+// ingester holds what handle depends on. Build it with newIngester, which fills in
+// every field; tests may override fields afterwards (for example tiny timeouts).
 type ingester struct {
 	producer producer
-	// store is not used yet: step 6c stores each valid event and sends its triage job.
-	store    eventStore
-	dlqTopic string
-	now      func() time.Time
+	// store is not used yet: step 6c.6 stores each valid event and sends its triage job.
+	store     eventStore
+	dlqTopic  string
+	jobsTopic string
+	now       func() time.Time
 	// log is injected instead of using the global slog, so a test can pass a logger
 	// that writes to a buffer and check what was logged. run passes slog.Default().
 	log *slog.Logger
+
+	dbPolicy       retry.Policy
+	produceTimeout time.Duration
+	markTimeout    time.Duration
+}
+
+// newIngester returns an ingester with every field set, so no caller can forget one
+// (a struct literal without log, for example, panics on the first log line).
+func newIngester(p producer, s eventStore, cfg Config, log *slog.Logger) *ingester {
+	return &ingester{
+		producer:       p,
+		store:          s,
+		dlqTopic:       cfg.DLQTopic,
+		jobsTopic:      cfg.JobsTopic,
+		now:            time.Now,
+		log:            log,
+		dbPolicy:       dbPolicy,
+		produceTimeout: produceTimeout,
+		markTimeout:    markTimeout,
+	}
+}
+
+// sendSync produces rec and waits for the ack, for at most produceTimeout. Every send
+// goes through it, so none can block a batch for longer.
+func (in *ingester) sendSync(ctx context.Context, rec *kgo.Record) error {
+	ctx, cancel := context.WithTimeout(ctx, in.produceTimeout)
+	defer cancel()
+	return in.producer.ProduceSync(ctx, rec).FirstErr()
 }
 
 // handle checks one record.
@@ -99,9 +154,9 @@ func (in *ingester) handle(ctx context.Context, rec *kgo.Record) error {
 		"stage", stage,
 		"err", capString(err.Error(), maxDLQErrorBytes), // same cap as the header, same reason
 	)
-	// ProduceSync waits for Kafka's ack, so the commit after the batch means
+	// sendSync waits for Kafka's ack, so the commit after the batch means
 	// "this record is either handled or safely in the DLQ".
-	if err := in.producer.ProduceSync(ctx, dlqRecord(rec, in.dlqTopic, stage, err, now)).FirstErr(); err != nil {
+	if err := in.sendSync(ctx, dlqRecord(rec, in.dlqTopic, stage, err, now)); err != nil {
 		return fmt.Errorf("produce to %s: %w", in.dlqTopic, err)
 	}
 	return nil

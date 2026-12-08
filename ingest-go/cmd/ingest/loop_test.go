@@ -60,8 +60,8 @@ func TestLoopWithFakeKafka(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// store is nil: handle doesn't use it until 6c, which brings a fake.
-	in := &ingester{producer: consumer, dlqTopic: cfg.DLQTopic, now: time.Now, log: discardLog}
+	// store is nil: handle doesn't use it until 6c.6; 6c.8 brings a fake.
+	in := newIngester(consumer, nil, cfg, discardLog)
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -211,8 +211,8 @@ func TestOneRecordPerPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// store is nil: handle doesn't use it until 6c.6.
-	in := &ingester{producer: consumer, dlqTopic: cfg.DLQTopic, now: time.Now, log: discardLog}
+	// store is nil: handle doesn't use it until 6c.6; 6c.8 brings a fake.
+	in := newIngester(consumer, nil, cfg, discardLog)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	loopErr := make(chan error, 1)

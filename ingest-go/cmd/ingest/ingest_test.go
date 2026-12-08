@@ -37,6 +37,13 @@ func (f *fakeProducer) ProduceSync(_ context.Context, rs ...*kgo.Record) kgo.Pro
 
 var testNow = time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 
+// testIngester builds an ingester the way run does, with a fixed clock and no store.
+func testIngester(p producer, log *slog.Logger) *ingester {
+	in := newIngester(p, nil, Config{DLQTopic: "dlq", JobsTopic: "triage-jobs"}, log)
+	in.now = func() time.Time { return testNow }
+	return in
+}
+
 // discardLog is for tests that don't look at the log output.
 var discardLog = slog.New(slog.NewTextHandler(io.Discard, nil))
 
@@ -174,7 +181,7 @@ func TestHandle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &fakeProducer{}
-			in := &ingester{producer: fake, dlqTopic: "dlq", now: func() time.Time { return testNow }, log: discardLog}
+			in := testIngester(fake, discardLog)
 			rec := newRecord(tc.value, tc.headers...)
 
 			if err := in.handle(t.Context(), rec); err != nil {
@@ -203,7 +210,7 @@ func TestHandle(t *testing.T) {
 
 func TestHandleProducerFailure(t *testing.T) {
 	down := errors.New("broker down")
-	in := &ingester{producer: &fakeProducer{err: down}, dlqTopic: "dlq", now: func() time.Time { return testNow }, log: discardLog}
+	in := testIngester(&fakeProducer{err: down}, discardLog)
 
 	err := in.handle(t.Context(), newRecord("not json", schemaV1))
 	if !errors.Is(err, down) {
@@ -215,12 +222,7 @@ func TestHandleProducerFailure(t *testing.T) {
 // attacker-sized field would otherwise become an equally big log line.
 func TestHandleCapsLoggedError(t *testing.T) {
 	var buf bytes.Buffer
-	in := &ingester{
-		producer: &fakeProducer{},
-		dlqTopic: "dlq",
-		now:      func() time.Time { return testNow },
-		log:      slog.New(slog.NewTextHandler(&buf, nil)),
-	}
+	in := testIngester(&fakeProducer{}, slog.New(slog.NewTextHandler(&buf, nil)))
 	// Strict decoding rejects an unknown field and quotes its name in the error,
 	// so a 5,000-byte field name makes a 5,000-byte error.
 	longField := strings.Repeat("x", 5000)

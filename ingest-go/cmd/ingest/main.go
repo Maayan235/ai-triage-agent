@@ -36,8 +36,9 @@ const (
 
 	// rebalanceTimeout is how long the group waits for this member during a rebalance.
 	// It is set explicitly so the time budget can be checked against it instead of a
-	// library default. 120 s, not franz-go's default 60 s: a produce that is already in
-	// flight can't be cut short and adds about 30 s to the worst case.
+	// library default. 120 s, not franz-go's default 60 s, for margin: the worst batch
+	// is 46 s, and with 60 s the limit TestTimeBudgetFitsRebalanceTimeout checks (3/4,
+	// so 45 s) would already be exceeded.
 	rebalanceTimeout = 120 * time.Second
 )
 
@@ -88,15 +89,9 @@ func run(ctx context.Context, getenv func(string) string) error {
 	// Close leaves the group cleanly, so other members get its partitions right away.
 	defer client.Close()
 
-	// The same client consumes and produces (DLQ). Its producer defaults fit:
-	// idempotent, acks=all.
-	in := &ingester{
-		producer: client,
-		store:    store.New(pool),
-		dlqTopic: cfg.DLQTopic,
-		now:      time.Now,
-		log:      slog.Default(),
-	}
+	// The same client consumes and produces (DLQ and triage jobs): acks=all, idempotent,
+	// with in-flight cancellation allowed (see newKafkaClient).
+	in := newIngester(client, store.New(pool), cfg, slog.Default())
 
 	slog.Info("ingest started", "config", cfg) // Config.LogValue hides the database URL
 	return in.loop(ctx, client)
@@ -117,6 +112,18 @@ func newKafkaClient(cfg Config) (*kgo.Client, error) {
 		// A brand-new group starts at the oldest message.
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 		kgo.RebalanceTimeout(rebalanceTimeout),
+		// With the idempotent producer (the default), franz-go refuses to cancel a
+		// record once its request is in flight: it can't tell "never received" from
+		// "written, reply lost", so it keeps waiting for the outcome. A broker that
+		// accepts the request and never answers would then block sendSync, and the
+		// whole batch, with no limit (TestSendSyncBoundedWhenBrokerHangs). This option
+		// lets produceTimeout cancel it anyway.
+		// The cost: a canceled record may already be stored, and our next attempt
+		// (redelivery) can then write it twice. Our design allows that already:
+		// consumers of triage-jobs dedupe on event_id, and DLQ readers on the source
+		// topic, partition and offset. Kafka's dedupe still covers the client's own
+		// internal retries.
+		kgo.AllowIdempotentProduceCancellation(),
 	)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka client: %w", err)
