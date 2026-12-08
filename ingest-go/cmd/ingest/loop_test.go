@@ -176,12 +176,20 @@ func TestOneRecordPerPoll(t *testing.T) {
 	defer cluster.Close()
 	addrs := cluster.ListenAddrs()
 
-	// Count our group's commits. Returning false leaves the request to the cluster's
-	// normal handling and keeps this function installed.
-	var commits atomic.Int64
+	// Count our group's commits, and record the rebalance timeout our JoinGroup asks
+	// for. Returning false leaves the request to the cluster's normal handling and keeps
+	// this function installed.
+	var commits, joinRebalanceMillis atomic.Int64
 	cluster.Control(func(req kmsg.Request) (kmsg.Response, error, bool) {
-		if c, ok := req.(*kmsg.OffsetCommitRequest); ok && c.Group == "ingest" {
-			commits.Add(1)
+		switch r := req.(type) {
+		case *kmsg.OffsetCommitRequest:
+			if r.Group == "ingest" {
+				commits.Add(1)
+			}
+		case *kmsg.JoinGroupRequest:
+			if r.Group == "ingest" {
+				joinRebalanceMillis.Store(int64(r.RebalanceTimeoutMillis))
+			}
 		}
 		return nil, nil, false
 	})
@@ -229,5 +237,10 @@ func TestOneRecordPerPoll(t *testing.T) {
 	}
 	if n := commits.Load(); n < records {
 		t.Errorf("got %d commits for %d records, want at least %d (one record per poll)", n, records, records)
+	}
+	// Without kgo.RebalanceTimeout the client would silently use franz-go's 60 s, below
+	// what TestTimeBudgetFitsRebalanceTimeout assumes.
+	if got, want := joinRebalanceMillis.Load(), rebalanceTimeout.Milliseconds(); got != want {
+		t.Errorf("JoinGroup rebalance timeout = %d ms, want %d ms (rebalanceTimeout)", got, want)
 	}
 }

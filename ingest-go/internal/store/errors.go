@@ -38,19 +38,23 @@ func IsTransient(err error) bool {
 		return true
 	}
 
-	// The connection failed: refused, reset, closed mid-query, or the server restarting.
+	// Postgres answered with a SQLSTATE code: the code decides, even inside a
+	// ConnectError. So a wrong password (28P01) or a missing database (3D000) fails at
+	// once: retrying can't fix them, and repeated failed logins can trigger lockouts or
+	// alerts. Checked before the connection rules, which would otherwise call every
+	// ConnectError transient.
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return transientSQLState(pgErr.Code)
+	}
+
+	// No answer arrived: the connection was refused, reset, or closed mid-query.
 	var connectErr *pgconn.ConnectError
 	var netErr net.Error
 	if errors.As(err, &connectErr) || errors.As(err, &netErr) ||
 		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		pgconn.SafeToRetry(err) {
 		return true
-	}
-
-	// Postgres answered: its SQLSTATE code says whether to try again later.
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		return transientSQLState(pgErr.Code)
 	}
 
 	// Any other error is retried. That is safe because all three Store operations are
@@ -76,7 +80,7 @@ func transientSQLState(code string) bool {
 		"53": // insufficient resources
 		return true
 	}
-	return false // 22, 23, 42 and the rest: retrying gives the same answer
+	return false // 22, 23, 28, 3D, 42 and the rest: retrying gives the same answer
 }
 
 // IsDataError reports whether Postgres rejected the record's data (classes 22 and 23).
